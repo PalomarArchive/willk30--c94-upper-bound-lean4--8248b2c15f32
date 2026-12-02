@@ -1,0 +1,147 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathlib-initiative/formalization.yaml/main/schema/formalization.schema.json
+version: "v0.4"
+
+project:
+  name: "Upper bound C94 <= 1.570479158429 for deterministic online bin packing via a 2322-interval pricing certificate"
+  description: >-
+    Lean 4 formalization of the upper bound
+    C94 <= 201431855117992903200674131547545287965417 / 128261399737095411415305145034022600000000
+    (= 1.5704791584286393...) and its rounded bound C94 <= 1.570479158429 for
+    Terence Tao's Optimization Constant 94a (asymptotic competitive ratio of
+    deterministic one-dimensional online bin packing), together with the
+    explicit finite-input additive bound A(I) <= R_exact * OPT(I) + 7015 for an
+    explicit feasible deterministic online algorithm C94.Cert.c94. The
+    statement surface in Challenge.lean imports only Mathlib and defines
+    Constant94a.Item, load, IsPacking, OPT, OnlineAlg, and Constant94a.C94. The
+    proof combines the online multi-container Advanced Harmonic algorithm (v4),
+    quota invariants, a threshold-separating charging scheme, and 37 balanced
+    decide +kernel sub-chunks across five parallel modules checking 2,322 dual
+    intervals across [0, 1/2]. Only the standard axioms propext, Quot.sound,
+    and Classical.choice are used.
+  authors:
+    - "Will Kirschenman"
+  license: "Apache-2.0"
+  responsible_maintainers:
+    - "Will Kirschenman"
+
+classification:
+  arxiv:
+    - "math.CO"
+    - "cs.DS"
+  msc2020:
+    - "68W27"
+    - "90C27"
+    - "90C05"
+
+sources:
+  - title: "Online bin packing v4 certificate, exact dual checker, and Lean 4 formalization for C94"
+    authors:
+      - "Will Kirschenman"
+    id: "https://github.com/willk30/optimization-certificates/tree/5ce59e34645335e3b0a3c98030d94f0182ae010a/online-bin-packing-v4"
+    type: "other"
+    location: "https://github.com/willk30/optimization-certificates/tree/5ce59e34645335e3b0a3c98030d94f0182ae010a/online-bin-packing-v4"
+    relationship: "adapts"
+    author_endorsement: "participated"
+    note: >-
+      Source certificate data (bounds, bands, reserves, proportions, duals,
+      tiny-weights) and Lean 4 proof architecture ported to a standalone Lean
+      v4.36.0 / Mathlib v4.36.0 module-based repository without sorry or
+      native_decide.
+  - title: "Optimization constant 94a (Online bin packing asymptotic competitive ratio)"
+    contributors:
+      - name: "Terence Tao"
+        role: "catalogue maintainer and problem curator"
+    id: "https://teorth.github.io/optimizationproblems/constants/94a.html"
+    type: "web discussion"
+    location: "https://teorth.github.io/optimizationproblems/constants/94a.html"
+    relationship: "background"
+    note: >-
+      Catalogue problem page defining deterministic online bin packing
+      asymptotic competitive ratio C94.
+  - title: "A new and improved algorithm for online bin packing"
+    authors:
+      - "János Balogh"
+      - "József Békési"
+      - "György Dósa"
+      - "Leah Epstein"
+      - "Asaf Levin"
+    id: "https://arxiv.org/abs/1707.01728"
+    type: "paper"
+    location: "ESA 2018, LIPIcs 112 (2018), 5:1-5:14"
+    relationship: "background"
+    author_endorsement: "not-contacted"
+    note: >-
+      Prior Advanced Harmonic framework establishing C94 <= 1.57829.
+
+related_formalizations:
+  - id: "https://github.com/willk30/optimization-certificates/tree/5ce59e34645335e3b0a3c98030d94f0182ae010a/online-bin-packing-v4/lean"
+    relationship: "supersedes"
+    note: >-
+      Standalone Lean v4.36.0 Palomar-structured port with explicit module
+      headers, pricing certificate split into 37 balanced kernel-checked
+      sub-chunks across five parallel modules, and challenge/solution
+      separation.
+
+status:
+  scope: >-
+    Complete proof of Constant94a.c94_le_exact, Constant94a.c94_le_1570479158429,
+    and Constant94a.exists_alg_additive_exact, exported by Solution.lean, with no
+    sorry outside Challenge.lean and only Lean's standard axioms. Data tables
+    in C94/CertData.lean and C94/CertDuals.lean are verified against the
+    published certificate files by scripts/verify_data.py.
+  sorry_count: 0
+  sorry_in_definitions: 0
+  axioms:
+    - "propext"
+    - "Quot.sound"
+    - "Classical.choice"
+
+automation:
+  methods:
+    - method: "agent"
+  notes: >-
+    Prepared with AI assistance; reviewed by Will Kirschenman.
+
+fidelity:
+  divergences: >-
+    None known. The public Challenge.lean problem statement uses standard Mathlib
+    definitions reproducing deterministic online bin packing and matches
+    C94/Defs.lean verbatim.
+
+review:
+  status: "agent-reviewed"
+  reviewers: []
+  notes: >-
+    Verified locally on Lean v4.36.0 / Mathlib v4.36.0 (lake build, axiom audit,
+    lake comparator with Lean default kernel and NanoDa 0.4.17, standalone
+    con-ron --verified, independent data checks, and Palomar source compliance).
+
+alignment:
+  namespace: "Constant94a"
+  statements:
+    - source: "Tao's Optimization constant 94a: exact rational upper bound C94 <= R_exact"
+      lean: "Constant94a.c94_le_exact"
+      module: "Solution"
+      status: "proved"
+      note: >-
+        Proves C94 <= 201431855117992903200674131547545287965417 /
+        128261399737095411415305145034022600000000 from
+        C94.Cert.c94_le_exact_proof.
+    - source: "Tao's Optimization constant 94a: rounded upper bound C94 <= 1.570479158429"
+      lean: "Constant94a.c94_le_1570479158429"
+      module: "Solution"
+      status: "proved"
+      note: >-
+        Proves C94 <= 1570479158429 / 1000000000000 from
+        C94.Cert.c94_le_1570479158429_proof.
+    - source: "Finite-input additive bound A(I) <= R_exact * OPT(I) + 7015 for an explicit feasible online algorithm"
+      lean: "Constant94a.exists_alg_additive_exact"
+      module: "Solution"
+      status: "proved"
+      note: >-
+        Proved using C94.Cert.c94, C94.Cert.c94_feasible, and
+        C94.Cert.c94_additive_exact.
+
+acknowledgements: >-
+  Lean 4, Mathlib, Terence Tao's optimization constants catalogue, Balogh et al.
+  (ESA 2018), and the Palomar registry template and checkers.
