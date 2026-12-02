@@ -2,7 +2,7 @@ module
 
 public import Init
 
-/-! Exact G2 certificate data generated from `publish_certs/online-bin-packing-v4/certificate/`
+/-! Exact G2 certificate data generated from `online-bin-packing-v4/certificate/`
 by `scripts/gen_g2_cert.py`. Verified against the source files by `scripts/verify_data.py`. -/
 
 @[expose] public section

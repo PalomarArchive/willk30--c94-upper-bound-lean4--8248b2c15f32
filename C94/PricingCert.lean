@@ -1,16 +1,13 @@
 module
 
 public import C94.CertMaster
-public import C94.CertDuals
+public import C94.PricingExec
 
 /-!
-# C94 — high-speed G2 pricing checker and soundness proofs
+# C94 — soundness proofs for the G2 pricing checker (`C94.PricingCert`)
 
-This module provides the kernel-fast executable verifier for the published G2 certificate
-(`C94/CertDuals.lean`, `2,322` dual rows partitioning `(0, 1/2)` and `3,046` breakpoint events),
-using 40-bit integer weight/density upper bounds (`wLo/wHi`, `Dint`), 30-block event sweep,
-zero `@[irreducible]` table lookups in the inner loop, and exact rational fallback on zero-slack
-rows, along with its complete soundness proof.
+Proves full mathematical soundness of the executable knapsack and blocked-sweep checker in
+`C94.PricingExec` against `RowValid tbl t rp` and `weightOf (wt tbl t rp) B ≤ Rn / Rd`.
 -/
 
 @[expose] public section
@@ -18,967 +15,6 @@ rows, along with its complete soundness proof.
 namespace C94.Cert
 
 set_option maxRecDepth 200000
-
-/-! ## Constants -/
-
-def Rn : Nat := 201431855117992903200674131547545287965417
-def Rd : Nat := 128261399737095411415305145034022600000000
-def Bn : Nat := 1476182660244665564303158
-def Bd : Nat := 2318291742624454596892229
-def SV : Nat := 1099511627776
-
-def fracRed (n d : Nat) : Nat × Nat :=
-  let g := Nat.gcd n d
-  (n / g, d / g)
-
-/-! ## Table validation & O(N) blocked sweep construction -/
-
-def checkUnitFrac (p : Nat × Nat) : Bool :=
-  Nat.blt 0 p.2 && Nat.blt 0 p.1 && Nat.ble p.1 p.2
-
-def checkAllRowsAux (bPrev : Nat × Nat) :
-    Nat → List (Nat × Nat × List (Nat × Nat × Nat × Nat)) → List (Nat × Nat) → Bool
-  | 904, [(jg, D, items)], [] =>
-    Nat.beq jg 904 && rowOK (D, items) && !items.isEmpty &&
-    items.all (fun e => Nat.ble 1 e.1 && Nat.ble e.1 resL.length)
-  | j, (jg, D, items) :: pRest, bCurr :: bRest =>
-    Nat.beq j jg && Nat.ble j 903 && rowOK (D, items) && !items.isEmpty &&
-    items.all (fun e => Nat.blt 0 e.1 && Nat.ble (e.1 * bPrev.1) bPrev.2) &&
-    (match Nat.ble j 342 with
-     | true => items.all (fun e => Nat.beq e.1 1 || Nat.beq e.1 2) &&
-               items.any (fun e => Nat.beq e.1 2)
-     | false => true) &&
-    checkAllRowsAux bCurr (j + 1) pRest bRest
-  | _, _, _ => false
-
-def checkAllRowsOK : Bool :=
-  Nat.beq bL.length 904 &&
-  bL.all checkUnitFrac &&
-  antiB bL &&
-  Nat.beq resL.length 73 &&
-  resL.all checkUnitFrac &&
-  match bL with
-  | _b0 :: b1 :: bRest => checkAllRowsAux b1 2 propL bRest
-  | _ => false
-
-def dNumOfItems : List (Nat × Nat × Nat × Nat) → Nat
-  | [] => 0
-  | e :: rest => match Nat.beq e.1 2 with | true => e.2.2.2 | false => dNumOfItems rest
-
-def mkClassSt (j : Nat) (bj bp : Nat × Nat) (D : Nat)
-    (items : List (Nat × Nat × Nat × Nat)) : ClassSt :=
-  let M := items.foldl (fun acc e => acc + e.1 * e.2.2.2) 0
-  let PQ := items.foldl (fun (pq : Nat × Nat) e =>
-    let vn := e.1 * bp.1
-    match Nat.blt bp.2 (2 * vn) with
-    | true => (pq.1, pq.2 + e.2.2.2)
-    | false => (pq.1 + e.2.2.2, pq.2 + e.2.2.2)) (0, 0)
-  let (dn, dd) := match Nat.ble j 342 with | true => (dNumOfItems items, D) | false => (0, 1)
-  { j := j, bjn := bj.1, bjd := bj.2, ubn := bp.1, ubd := bp.2,
-    dn := dn, dd := dd, M := M, P := PQ.1, Q := PQ.2 }
-
-def mkTinySt (D : Nat) (items : List (Nat × Nat × Nat × Nat)) : ClassSt :=
-  let PQ := items.foldl (fun (pq : Nat × Nat) e =>
-    let vr := resL.getD (e.1 - 1) (0, 1)
-    match Nat.blt vr.2 (2 * vr.1) with
-    | true => (pq.1, pq.2 + e.2.2.2)
-    | false => (pq.1 + e.2.2.2, pq.2 + e.2.2.2)) (0, 0)
-  { j := 904, bjn := 0, bjd := 1, ubn := 0, ubd := 1,
-    dn := 0, dd := 1, M := D, P := PQ.1, Q := PQ.2 }
-
-def splitBlocksAux : Nat → List ClassSt → List ClassSt → List (Nat × List ClassSt)
-  | _, [], [] => []
-  | _, cur@(c :: _), [] => [(c.j, cur.reverse)]
-  | 0, cur@(c :: _), c' :: rest => (c.j, cur.reverse) :: splitBlocksAux 29 [c'] rest
-  | 0, [], c :: rest => splitBlocksAux 29 [c] rest
-  | n + 1, cur, c :: rest => splitBlocksAux n (c :: cur) rest
-
-def initSweepAux (bPrev : Nat × Nat) (acc : List ClassSt) :
-    List (Nat × Nat × List (Nat × Nat × Nat × Nat)) → List (Nat × Nat) → SweepState
-  | [(_j, D, items)], [] =>
-    { blocks := splitBlocksAux 30 [] acc, tiny := mkTinySt D items }
-  | (j, D, items) :: pRest, bCurr :: bRest =>
-    initSweepAux bCurr (mkClassSt j bCurr bPrev D items :: acc) pRest bRest
-  | _, _ =>
-    { blocks := []
-      tiny := { j := 904, bjn := 0, bjd := 1, ubn := 0, ubd := 1, dn := 0, dd := 1, M := 1, P := 0, Q := 0 } }
-
-def initSweepState : SweepState :=
-  match bL with
-  | _b0 :: b1 :: bRest => initSweepAux b1 [] propL bRest
-  | _ => { blocks := [], tiny := { j := 904, bjn := 0, bjd := 1, ubn := 0, ubd := 1, dn := 0, dd := 1, M := 1, P := 0, Q := 0 } }
-
-/-! ## Structural Nat.ble bottom-up mergeSort -/
-
-def mergeAux {α : Type} (le : α → α → Bool) (x : α) (xs : List α)
-    (ms : List α → List α) : List α → List α
-  | [] => x :: xs
-  | y :: ys =>
-    match le x y with
-    | true => x :: ms (y :: ys)
-    | false => y :: mergeAux le x xs ms ys
-
-def mergeSorted {α : Type} (le : α → α → Bool) : List α → List α → List α
-  | [], ys => ys
-  | x :: xs, ys => mergeAux le x xs (mergeSorted le xs) ys
-
-def mergePairs {α : Type} (le : α → α → Bool) : List (List α) → List (List α)
-  | a :: b :: rest => mergeSorted le a b :: mergePairs le rest
-  | xs => xs
-
-def mergeAll {α : Type} (le : α → α → Bool) : Nat → List (List α) → List α
-  | _, [] => []
-  | _, [a] => a
-  | 0, ls => ls.flatten
-  | fuel + 1, ls => mergeAll le fuel (mergePairs le ls)
-
-def fastSort {α : Type} (le : α → α → Bool) (fuel : Nat) (xs : List α) : List α :=
-  mergeAll le fuel (xs.map (fun x => [x]))
-
-/-! ## Event reconstruction & validation -/
-
-def evItemEq (a b : EvItem) : Bool :=
-  Nat.beq a.bpn b.bpn && Nat.beq a.bpd b.bpd && Nat.beq a.j b.j && Nat.beq a.s b.s &&
-  Bool.beq a.isSub b.isSub
-
-theorem evItemEq_eq (a b : EvItem) (h : evItemEq a b = true) : a = b := by
-  rcases a with ⟨abpn, abpd, aj, as_, ais⟩
-  rcases b with ⟨bbpn, bbpd, bj, bs, bis⟩
-  unfold evItemEq at h
-  simp only [Bool.and_eq_true] at h
-  rcases h with ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
-  have e1 := Nat.eq_of_beq_eq_true h1
-  have e2 := Nat.eq_of_beq_eq_true h2
-  have e3 := Nat.eq_of_beq_eq_true h3
-  have e4 := Nat.eq_of_beq_eq_true h4
-  have e5 : ais = bis := by cases ais <;> cases bis <;> first | rfl | exact absurd h5 (by decide)
-  subst e1; subst e2; subst e3; subst e4; subst e5; rfl
-
-def evListEq : List EvItem → List EvItem → Bool
-  | [], [] => true
-  | a :: l₁, b :: l₂ => evItemEq a b && evListEq l₁ l₂
-  | _, _ => false
-
-theorem evListEq_eq : ∀ a b : List EvItem, evListEq a b = true → a = b
-  | [], [], _ => rfl
-  | _ :: _, [], h => by simp [evListEq] at h
-  | [], _ :: _, h => by simp [evListEq] at h
-  | a :: l₁, b :: l₂, h => by
-    unfold evListEq at h
-    simp only [Bool.and_eq_true] at h
-    rw [evItemEq_eq a b h.1, evListEq_eq l₁ l₂ h.2]
-
-def classStEq (a b : ClassSt) : Bool :=
-  Nat.beq a.j b.j && Nat.beq a.bjn b.bjn && Nat.beq a.bjd b.bjd &&
-  Nat.beq a.ubn b.ubn && Nat.beq a.ubd b.ubd && Nat.beq a.dn b.dn &&
-  Nat.beq a.dd b.dd && Nat.beq a.M b.M && Nat.beq a.P b.P && Nat.beq a.Q b.Q
-
-theorem classStEq_eq (a b : ClassSt) (h : classStEq a b = true) : a = b := by
-  rcases a with ⟨aj, abjn, abjd, aubn, aubd, adn, add, aM, aP, aQ⟩
-  rcases b with ⟨bj, bbjn, bbjd, bubn, bubd, bdn, bdd, bM, bP, bQ⟩
-  unfold classStEq at h
-  simp only [Bool.and_eq_true] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩
-  have e1 := Nat.eq_of_beq_eq_true h1
-  have e2 := Nat.eq_of_beq_eq_true h2
-  have e3 := Nat.eq_of_beq_eq_true h3
-  have e4 := Nat.eq_of_beq_eq_true h4
-  have e5 := Nat.eq_of_beq_eq_true h5
-  have e6 := Nat.eq_of_beq_eq_true h6
-  have e7 := Nat.eq_of_beq_eq_true h7
-  have e8 := Nat.eq_of_beq_eq_true h8
-  have e9 := Nat.eq_of_beq_eq_true h9
-  have e10 := Nat.eq_of_beq_eq_true h10
-  subst e1; subst e2; subst e3; subst e4; subst e5
-  subst e6; subst e7; subst e8; subst e9; subst e10; rfl
-
-def classStListEq : List ClassSt → List ClassSt → Bool
-  | [], [] => true
-  | a :: l₁, b :: l₂ => classStEq a b && classStListEq l₁ l₂
-  | _, _ => false
-
-theorem classStListEq_eq : ∀ a b : List ClassSt, classStListEq a b = true → a = b
-  | [], [], _ => rfl
-  | _ :: _, [], h => by simp [classStListEq] at h
-  | [], _ :: _, h => by simp [classStListEq] at h
-  | a :: l₁, b :: l₂, h => by
-    unfold classStListEq at h
-    simp only [Bool.and_eq_true] at h
-    rw [classStEq_eq a b h.1, classStListEq_eq l₁ l₂ h.2]
-
-def blocksEq : List (Nat × List ClassSt) → List (Nat × List ClassSt) → Bool
-  | [], [] => true
-  | (m₁, cs₁) :: l₁, (m₂, cs₂) :: l₂ =>
-    Nat.beq m₁ m₂ && classStListEq cs₁ cs₂ && blocksEq l₁ l₂
-  | _, _ => false
-
-theorem blocksEq_eq : ∀ a b : List (Nat × List ClassSt), blocksEq a b = true → a = b
-  | [], [], _ => rfl
-  | _ :: _, [], h => by simp [blocksEq] at h
-  | [], _ :: _, h => by simp [blocksEq] at h
-  | (m₁, cs₁) :: l₁, (m₂, cs₂) :: l₂, h => by
-    unfold blocksEq at h
-    simp only [Bool.and_eq_true] at h
-    rw [Nat.eq_of_beq_eq_true h.1.1, classStListEq_eq cs₁ cs₂ h.1.2, blocksEq_eq l₁ l₂ h.2]
-
-def sweepStateEq (a b : SweepState) : Bool :=
-  blocksEq a.blocks b.blocks && classStEq a.tiny b.tiny
-
-theorem sweepStateEq_eq (a b : SweepState) (h : sweepStateEq a b = true) : a = b := by
-  rcases a with ⟨ab, at_⟩
-  rcases b with ⟨bb, bt⟩
-  unfold sweepStateEq at h
-  simp only [Bool.and_eq_true] at h
-  congr 1
-  · exact blocksEq_eq ab bb h.1
-  · exact classStEq_eq at_ bt h.2
-
-def mkVolEv (j : Nat) (vol : Nat × Nat) (s : Nat) : EvItem :=
-  match Nat.blt vol.2 (2 * vol.1) with
-  | true => { bpn := vol.2 - vol.1, bpd := vol.2, j := j, s := s, isSub := false }
-  | false => { bpn := vol.1, bpd := vol.2, j := j, s := s, isSub := true }
-
-def rowEvsAux (j : Nat) (bp : Nat × Nat) (idx : Nat) :
-    List (Nat × Nat × Nat × Nat) → List (EvItem × Nat × Nat) → List (EvItem × Nat × Nat)
-  | [], acc => acc
-  | e :: rest, acc =>
-    let vol := match Nat.beq j 904 with
-      | true => resL.getD (e.1 - 1) (0, 1)
-      | false => (e.1 * bp.1, bp.2)
-    rowEvsAux j bp (idx + 1) rest ((mkVolEv j vol e.2.2.2, j, idx) :: acc)
-
-def canonEvsAux (bPrev : Nat × Nat) (acc : List (EvItem × Nat × Nat)) :
-    List (Nat × Nat × List (Nat × Nat × Nat × Nat)) → List (Nat × Nat) → List (EvItem × Nat × Nat)
-  | [(j, _D, items)], [] => rowEvsAux j (0, 1) 0 items acc
-  | (j, _D, items) :: pRest, bCurr :: bRest =>
-    canonEvsAux bCurr (rowEvsAux j bPrev 0 items acc) pRest bRest
-  | _, _ => acc
-
-def canonEvs : List (EvItem × Nat × Nat) :=
-  (match bL with
-   | _b0 :: b1 :: bRest => canonEvsAux b1 [] propL bRest
-   | _ => []).reverse
-
-def evKeyLe (a b : EvItem × Nat × Nat) : Bool :=
-  let lhs := a.1.bpn * b.1.bpd
-  let rhs := b.1.bpn * a.1.bpd
-  Nat.blt lhs rhs ||
-  (Nat.beq lhs rhs && (Nat.blt a.2.1 b.2.1 || (Nat.beq a.2.1 b.2.1 && Nat.ble a.2.2 b.2.2)))
-
-def evList : List EvItem :=
-  (fastSort evKeyLe 14 canonEvs).map (·.1)
-
-def bpsNondecr : List EvItem → Bool
-  | [] => true
-  | [_] => true
-  | a :: b :: rest => Nat.ble (a.bpn * b.bpd) (b.bpn * a.bpd) && bpsNondecr (b :: rest)
-
-def checkEventsOK : Bool :=
-  evList.all (fun e => Nat.blt 0 e.bpd && Nat.ble e.bpn e.bpd) &&
-  bpsNondecr evList
-
-/-! ## Blocked sweep state transitions (tail-recursive) -/
-
-def applyEvClsAux (j : Nat) (isSub : Bool) (s : Nat) (acc : List ClassSt) :
-    List ClassSt → Option (List ClassSt)
-  | [] => none
-  | c :: rest =>
-    match Nat.beq c.j j with
-    | true =>
-      match isSub with
-      | true =>
-        match Nat.ble s c.Q with
-        | true => some (acc.reverseAux ({ c with Q := c.Q - s } :: rest))
-        | false => none
-      | false =>
-        some (acc.reverseAux ({ c with P := c.P + s } :: rest))
-    | false =>
-      applyEvClsAux j isSub s (c :: acc) rest
-
-def applyEvBlocksAux (j : Nat) (isSub : Bool) (s : Nat) (acc : List (Nat × List ClassSt)) :
-    List (Nat × List ClassSt) → Option (List (Nat × List ClassSt))
-  | [] => none
-  | (minJ, cs) :: rest =>
-    match Nat.blt j minJ with
-    | true => applyEvBlocksAux j isSub s ((minJ, cs) :: acc) rest
-    | false =>
-      match applyEvClsAux j isSub s [] cs with
-      | some cs' => some (acc.reverseAux ((minJ, cs') :: rest))
-      | none => none
-
-def applyEv (st : SweepState) (ev : EvItem) : Option SweepState :=
-  match Nat.beq ev.j 904 with
-  | true =>
-    let c := st.tiny
-    match ev.isSub with
-    | true =>
-      match Nat.ble ev.s c.Q with
-      | true => some { st with tiny := { c with Q := c.Q - ev.s } }
-      | false => none
-    | false =>
-      some { st with tiny := { c with P := c.P + ev.s } }
-  | false =>
-    match applyEvBlocksAux ev.j ev.isSub ev.s [] st.blocks with
-    | some blocks' => some { st with blocks := blocks' }
-    | none => none
-
-def consumeEvs (xn xd : Nat) :
-    SweepState → List EvItem → Nat → Option (SweepState × List EvItem × Nat)
-  | st, [], evIdx => some (st, [], evIdx)
-  | st, ev :: rest, evIdx =>
-    match Nat.ble (ev.bpn * xd) (xn * ev.bpd) with
-    | true =>
-      match applyEv st ev with
-      | some st' => consumeEvs xn xd st' rest (evIdx + 1)
-      | none => none
-    | false =>
-      some (st, ev :: rest, evIdx)
-
-def applyPQListAux (acc : List ClassSt) :
-    List ClassSt → List (Nat × Nat) → Option (List ClassSt × List (Nat × Nat))
-  | [], pqs => some (acc.reverse, pqs)
-  | c :: cs, (p, qv) :: pqs => applyPQListAux ({ c with P := p, Q := qv } :: acc) cs pqs
-  | _ :: _, [] => none
-
-def applyPQBlocksAux (acc : List (Nat × List ClassSt)) :
-    List (Nat × List ClassSt) → List (Nat × Nat) → Option (List (Nat × List ClassSt))
-  | [], [] => some (acc.reverse)
-  | (minJ, cs) :: rest, pqs =>
-    match applyPQListAux [] cs pqs with
-    | some (cs', pqs') => applyPQBlocksAux ((minJ, cs') :: acc) rest pqs'
-    | none => none
-  | [], _ :: _ => none
-
-def applyChunkPt (cp : ChunkPt) : Option SweepState :=
-  match applyPQBlocksAux [] initSweepState.blocks cp.clsPQ with
-  | some blocks' =>
-    some { blocks := blocks', tiny := { initSweepState.tiny with P := cp.tinyPQ.1, Q := cp.tinyPQ.2 } }
-  | none => none
-
-def applyChunkPtFast (cp : ChunkPt) : Option SweepState :=
-  match applyPQBlocksAux [] initSweepData.blocks cp.clsPQ with
-  | some blocks' =>
-    some { blocks := blocks', tiny := { initSweepData.tiny with P := cp.tinyPQ.1, Q := cp.tinyPQ.2 } }
-  | none => none
-
-def extractClsPQ : List (Nat × List ClassSt) → List (Nat × Nat)
-  | [] => []
-  | (_, cs) :: rest => cs.map (fun c => (c.P, c.Q)) ++ extractClsPQ rest
-
-def cp0 : ChunkPt where
-  startIdx := 0
-  evIdx := 0
-  prevYn := 0
-  prevYd := 1
-  clsPQ := extractClsPQ initSweepState.blocks
-  tinyPQ := (initSweepState.tiny.P, initSweepState.tiny.Q)
-
-def cp0Data : ChunkPt where
-  startIdx := 0
-  evIdx := 0
-  prevYn := 0
-  prevYd := 1
-  clsPQ := extractClsPQ initSweepData.blocks
-  tinyPQ := (initSweepData.tiny.P, initSweepData.tiny.Q)
-
-theorem cp0Data_eq_cp0 (hinit : initSweepState = initSweepData) : cp0Data = cp0 := by
-  unfold cp0Data cp0
-  rw [hinit]
-
-/-! ## Pure structural knapsack checkers -/
-
-def bnbLoop (step : Nat → Bool) : Nat → Bool
-  | 0 => true
-  | c + 1 => step (c + 1) && bnbLoop step c
-
-def bnbGoInt (entries : List (Nat × Nat × Nat)) (rn rd bRem : Nat) : Bool :=
-  match entries with
-  | [] => true
-  | (sn, sd, v) :: rest =>
-    let rnSd := rn * sd
-    let snRd := sn * rd
-    match Nat.ble (rnSd * v) (bRem * snRd) with
-    | true => true
-    | false =>
-      match Nat.ble rnSd snRd with
-      | true => bnbGoInt rest rn rd bRem
-      | false =>
-        let rdSd := rd * sd
-        let cmax := (rnSd - 1) / snRd
-        match Nat.beq cmax 1 with
-        | true =>
-          Nat.ble v bRem &&
-          bnbGoInt rest (rnSd - snRd) rdSd (bRem - v) &&
-          bnbGoInt rest rn rd bRem
-        | false =>
-          bnbLoop (fun c =>
-            let cv := c * v
-            Nat.ble cv bRem && bnbGoInt rest (rnSd - c * snRd) rdSd (bRem - cv)) cmax &&
-          bnbGoInt rest rn rd bRem
-
-def bnbGoExact (entries : List (Nat × Nat × Nat × Nat)) (rn rd bn bd : Nat) : Bool :=
-  match entries with
-  | [] => true
-  | (sn, sd, hn, hd) :: rest =>
-    match Nat.ble (rn * hn * bd * sd) (bn * hd * sn * rd) with
-    | true => true
-    | false =>
-      match Nat.ble (rn * sd) (sn * rd) with
-      | true => bnbGoExact rest rn rd bn bd
-      | false =>
-        let cmax := (rn * sd - 1) / (rd * sn)
-        bnbLoop (fun c =>
-          let ch := c * hn * bd
-          Nat.ble ch (bn * hd) &&
-            bnbGoExact rest (rn * sd - c * sn * rd) (rd * sd) (bn * hd - ch) (bd * hd)) cmax &&
-        bnbGoExact rest rn rd bn bd
-
-def isHeadEntry (capN capD : Nat) (e : Nat × Nat × Nat) : Bool :=
-  Nat.ble (e.2.1 * capN) (3 * e.1 * capD)
-
-def remComboOK (tail hints : List (Nat × Nat × Nat)) (rn rd bRem : Nat) : Bool :=
-  match tail with
-  | [] => true
-  | (t0n, t0d, t0v) :: _ =>
-    Nat.ble (rn * t0v * t0d) (bRem * t0n * rd) ||
-    hints.any (fun (hrn, hrd, hbud) => Nat.ble (rn * hrd) (hrn * rd) && Nat.ble hbud bRem)
-
-def splitPairsOK (tail hints : List (Nat × Nat × Nat)) (capN capD bud s1n s1d v1 : Nat) :
-    List (Nat × Nat × Nat) → Bool
-  | [] => true
-  | (s2n, s2d, v2) :: rest =>
-    let ok2 :=
-      match Nat.blt (s1n * s2d * capD + s2n * s1d * capD) (capN * s1d * s2d) with
-      | true =>
-        Nat.ble (v1 + v2) bud &&
-        remComboOK tail hints
-          (capN * s1d * s2d - (s1n * s2d + s2n * s1d) * capD)
-          (capD * s1d * s2d)
-          (bud - (v1 + v2))
-      | false => true
-    ok2 && splitPairsOK tail hints capN capD bud s1n s1d v1 rest
-
-def splitCombosOK (tail hints : List (Nat × Nat × Nat)) (capN capD bud : Nat) :
-    List (Nat × Nat × Nat) → Bool
-  | [] => remComboOK tail hints capN capD bud
-  | (s1n, s1d, v1) :: rest =>
-    let ok1 :=
-      match Nat.blt (s1n * capD) (capN * s1d) with
-      | true =>
-        Nat.ble v1 bud &&
-        remComboOK tail hints (capN * s1d - s1n * capD) (capD * s1d) (bud - v1) &&
-        splitPairsOK tail hints capN capD bud s1n s1d v1 ((s1n, s1d, v1) :: rest)
-      | false => true
-    ok1 && splitCombosOK tail hints capN capD bud rest
-
-def rateIntLe (a b : Nat × Nat × Nat) : Bool :=
-  Nat.ble (b.2.2 * b.2.1 * a.1) (a.2.2 * a.2.1 * b.1)
-
-def checkDescInt : List (Nat × Nat × Nat) → Bool
-  | [] => true
-  | [_] => true
-  | a :: b :: rest => rateIntLe a b && checkDescInt (b :: rest)
-
-def rateExLe (a b : Nat × Nat × Nat × Nat) : Bool :=
-  Nat.ble (b.2.2.1 * b.2.1 * a.2.2.2 * a.1) (a.2.2.1 * a.2.1 * b.2.2.2 * b.1)
-
-def checkDescEx : List (Nat × Nat × Nat × Nat) → Bool
-  | [] => true
-  | [_] => true
-  | a :: b :: rest => rateExLe a b && checkDescEx (b :: rest)
-
-def splitTailCheck (entries : List (Nat × Nat × Nat)) (capN capD bud : Nat)
-    (hints : List (Nat × Nat × Nat)) : Bool :=
-  let head := entries.filter (isHeadEntry capN capD)
-  let tail := entries.filter (fun e => !(isHeadEntry capN capD e))
-  hints.all (fun (hrn, hrd, hbud) =>
-    Nat.blt 0 hrd &&
-    bnbGoInt (tail.filter (fun (sn, sd, _) => Nat.blt (sn * hrd) (hrn * sd))) hrn hrd hbud) &&
-  remComboOK tail hints capN capD bud &&
-  splitCombosOK tail hints capN capD bud head
-
-/-! ## High-speed 40-bit integer scan & validation (zero classRow/bL lookups) -/
-
-def checkBasicRow (r : DualRow) (prevYn prevYd fn fd : Nat) (todo : List EvItem) : Bool :=
-  Nat.blt 0 r.xd && Nat.blt 0 r.yd && Nat.blt 0 r.ud && Nat.blt 0 r.vd && Nat.blt 0 r.wd && Nat.blt 0 fd &&
-  Nat.blt (r.xn * r.yd) (r.yn * r.xd) &&
-  Nat.beq (r.xn * prevYd) (prevYn * r.xd) &&
-  Nat.ble (2 * r.yn) r.yd &&
-  Nat.ble (r.un * r.vd) (r.vn * r.ud) &&
-  Nat.ble r.vn r.vd &&
-  Nat.ble r.wn r.wd &&
-  Nat.ble fd fn &&
-  (match todo with | [] => true | ev :: _ => Nat.ble (r.yn * ev.bpd) (ev.bpn * r.yd)) &&
-  (match Nat.beq r.k 904 with
-   | true => true
-   | false => Nat.ble 2 r.k && Nat.ble r.k 903) &&
-  (match Nat.blt 0 r.anc with
-   | true => Nat.ble 2 r.anc && Nat.ble r.anc 342 && Nat.blt r.anc r.k && Nat.ble (3 * r.yn) r.yd
-   | false => true)
-
-def checkThrClass (r : DualRow) (c : ClassSt) : Bool :=
-  Nat.ble (c.bjn * r.xd) (r.xn * c.bjd) &&
-  Nat.ble (r.yn * c.ubd) (c.ubn * r.yd) &&
-  (match Nat.ble r.k 342 with
-   | false => true
-   | true =>
-     Nat.blt 0 c.dd && Nat.ble c.dn c.dd &&
-     Nat.ble (c.dd * r.ud * r.wd) ((c.dd + c.dn) * r.un * r.wd + (c.dd - c.dn) * r.wn * r.ud) &&
-     Nat.ble (c.dd * r.ud * r.vd) (c.dn * r.un * r.vd + c.dd * r.vn * r.ud) &&
-     Nat.ble (c.dd * r.vd * r.ud * r.wd)
-       ((c.dd - c.dn) * r.vn * r.ud * r.wd + 2 * c.dn * r.un * r.vd * r.wd +
-         c.dn * (r.wd - r.wn) * r.vd * r.ud))
-
-def checkAncClass (r : DualRow) (c : ClassSt) : Bool :=
-  Nat.ble (r.yn * c.bjd) (c.bjn * r.yd) &&
-  Nat.ble (r.yn * c.ubd + c.ubn * r.yd) (r.yd * c.ubd) &&
-  Nat.ble (r.xd * c.ubd) (r.xn * c.ubd + 2 * c.ubn * r.xd) &&
-  Nat.blt 0 c.dd && Nat.ble c.dn c.dd &&
-  let gn := r.yd * c.ubd - r.yn * c.ubd - c.ubn * r.yd
-  let gd := r.yd * c.ubd
-  Nat.blt (c.bjn * gd) (gn * c.bjd) &&
-  Nat.blt (gn * c.ubd) (c.ubn * gd) &&
-  Nat.ble (c.dn * ((r.wd - r.wn) * (gn * c.bjd - c.bjn * gd))) (c.dd * (r.wd * gd * c.bjd))
-
-def pushInt1 (Dint sn sd pNum pDen bestV : Nat) (acc : List (Nat × Nat × Nat)) :
-    Nat × List (Nat × Nat × Nat) :=
-  match Nat.ble (pNum * sd) (pDen * (bestV * sd + Dint * sn)) with
-  | true => (bestV, acc)
-  | false =>
-    let md := pDen * sd
-    let vNew := (pNum * sd - pDen * Dint * sn + md - 1) / md
-    (vNew, (sn, sd, vNew) :: acc)
-
-def pushIntCap (capN capD Dint sn sd pNum pDen bestV : Nat) (acc : List (Nat × Nat × Nat)) :
-    Nat × List (Nat × Nat × Nat) :=
-  match Nat.blt (sn * capD) (capN * sd) with
-  | true => pushInt1 Dint sn sd pNum pDen bestV acc
-  | false => (bestV, acc)
-
-/-- Scan all classes `j = 903 .. 2` in a single pass, sharing `j > k` prefix between unit and gap,
-    and validating `k` and `anc` metadata in-place. -/
-def scanClsInt (r : DualRow) (wLo wHi Dint : Nat) :
-    List ClassSt → Nat → List (Nat × Nat × Nat) → Nat → List (Nat × Nat × Nat) →
-    Bool → Bool → (Bool × Bool × Nat × List (Nat × Nat × Nat) × List (Nat × Nat × Nat))
-  | [], bestU, accU, _bestG, accG, seenK, seenAnc =>
-    let (_, accU') := pushInt1 Dint 1 2 wHi 1 bestU accU
-    (seenK, seenAnc, bestU, accU', accG)
-  | ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩ :: rest, bestU, accU, bestG, accG, seenK, seenAnc =>
-    let wUse := match Nat.ble P Q with | true => wHi | false => wLo
-    let num := P * (SV - wUse) + Q * wUse
-    match Nat.blt r.k j with
-    | true =>
-      -- j > r.k: shared prefix! (Note r.anc < r.k so j ≠ r.anc; b_j < b_k ≤ x_r < y_r)
-      match Nat.blt (bjn * r.yd) (r.yn * bjd) with
-      | false => (false, false, 0, [], [])
-      | true =>
-        let (bestU', accU') := pushInt1 Dint bjn bjd num M bestU accU
-        scanClsInt r wLo wHi Dint rest bestU' accU' bestU' accU' seenK seenAnc
-    | false =>
-      match Nat.beq j r.k with
-      | true =>
-        let c : ClassSt := ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩
-        match checkThrClass r c with
-        | false => (false, false, 0, [], [])
-        | true =>
-          match Nat.ble r.k 342 with
-          | true =>
-            let (bestU', accU') :=
-              match Nat.beq (bjn * r.xd) (r.xn * bjd) with
-              | true => pushInt1 Dint bjn bjd (SV * r.vn) r.vd bestU accU
-              | false =>
-                let (b1, a1) := pushInt1 Dint bjn bjd (SV * r.un) r.ud bestU accU
-                pushInt1 Dint r.xn r.xd (SV * r.vn) r.vd b1 a1
-            let (_, accG') := pushIntCap r.yn r.yd Dint bjn bjd (SV * r.un) r.ud bestG accG
-            scanClsInt r wLo wHi Dint rest bestU' accU' 0 accG' true seenAnc
-          | false =>
-            let (bestU', accU') := pushInt1 Dint bjn bjd num M bestU accU
-            let (_, accG') := pushIntCap r.yn r.yd Dint bjn bjd num M bestG accG
-            scanClsInt r wLo wHi Dint rest bestU' accU' 0 accG' true seenAnc
-      | false =>
-        -- j < r.k: only unit updates (anc may match here)
-        match Nat.blt 0 r.anc && Nat.beq j r.anc with
-        | true =>
-          let c : ClassSt := ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩
-          match checkAncClass r c with
-          | false => (false, false, 0, [], [])
-          | true =>
-            let gn := r.yd * ubd - r.yn * ubd - ubn * r.yd
-            let gd := r.yd * ubd
-            let bnNum := (r.wd - r.wn) * (gn * bjd - bjn * gd)
-            let bnDen := r.wd * gd * bjd
-            let ancD := (dd + dn) * bnDen
-            let lowN := dd * bnDen - dn * bnNum
-            let hiN := dd * bnDen + dd * bnNum
-            let (b1, a1) := pushInt1 Dint bjn bjd (SV * lowN) ancD bestU accU
-            let (bestU', accU') := pushInt1 Dint gn gd (SV * hiN) ancD b1 a1
-            scanClsInt r wLo wHi Dint rest bestU' accU' bestG accG seenK true
-        | false =>
-          let (bestU', accU') := pushInt1 Dint bjn bjd num M bestU accU
-          scanClsInt r wLo wHi Dint rest bestU' accU' bestG accG seenK seenAnc
-
-def scanBlockInt (r : DualRow) (wLo wHi Dint : Nat) :
-    List ClassSt → Nat → List (Nat × Nat × Nat) → Nat → List (Nat × Nat × Nat) →
-    Bool → Bool → (Bool × Bool × Nat × List (Nat × Nat × Nat) × Nat × List (Nat × Nat × Nat))
-  | [], bU, aU, bG, aG, sK, sA => (sK, sA, bU, aU, bG, aG)
-  | ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩ :: cRest, bU, aU, bG, aG, sK, sA =>
-    let wUse := match Nat.ble P Q with | true => wHi | false => wLo
-    let num := P * (SV - wUse) + Q * wUse
-    match Nat.blt r.k j with
-    | true =>
-      match Nat.blt (bjn * r.yd) (r.yn * bjd) with
-      | false => (false, false, 0, [], 0, [])
-      | true =>
-        let (bU', aU') := pushInt1 Dint bjn bjd num M bU aU
-        scanBlockInt r wLo wHi Dint cRest bU' aU' bU' aU' sK sA
-    | false =>
-      match Nat.beq j r.k with
-      | true =>
-        let c : ClassSt := ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩
-        match checkThrClass r c with
-        | false => (false, false, 0, [], 0, [])
-        | true =>
-          match Nat.ble r.k 342 with
-          | true =>
-            let (bU', aU') :=
-              match Nat.beq (bjn * r.xd) (r.xn * bjd) with
-              | true => pushInt1 Dint bjn bjd (SV * r.vn) r.vd bU aU
-              | false =>
-                let (b1, a1) := pushInt1 Dint bjn bjd (SV * r.un) r.ud bU aU
-                pushInt1 Dint r.xn r.xd (SV * r.vn) r.vd b1 a1
-            let (_, aG') := pushIntCap r.yn r.yd Dint bjn bjd (SV * r.un) r.ud bG aG
-            scanBlockInt r wLo wHi Dint cRest bU' aU' 0 aG' true sA
-          | false =>
-            let (bU', aU') := pushInt1 Dint bjn bjd num M bU aU
-            let (_, aG') := pushIntCap r.yn r.yd Dint bjn bjd num M bG aG
-            scanBlockInt r wLo wHi Dint cRest bU' aU' 0 aG' true sA
-      | false =>
-        match Nat.blt 0 r.anc && Nat.beq j r.anc with
-        | true =>
-          let c : ClassSt := ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩
-          match checkAncClass r c with
-          | false => (false, false, 0, [], 0, [])
-          | true =>
-            let gn := r.yd * ubd - r.yn * ubd - ubn * r.yd
-            let gd := r.yd * ubd
-            let bnNum := (r.wd - r.wn) * (gn * bjd - bjn * gd)
-            let bnDen := r.wd * gd * bjd
-            let ancD := (dd + dn) * bnDen
-            let lowN := dd * bnDen - dn * bnNum
-            let hiN := dd * bnDen + dd * bnNum
-            let (b1, a1) := pushInt1 Dint bjn bjd (SV * lowN) ancD bU aU
-            let (bU', aU') := pushInt1 Dint gn gd (SV * hiN) ancD b1 a1
-            scanBlockInt r wLo wHi Dint cRest bU' aU' bG aG sK true
-        | false =>
-          let (bU', aU') := pushInt1 Dint bjn bjd num M bU aU
-          scanBlockInt r wLo wHi Dint cRest bU' aU' bG aG sK sA
-
-def scanBlocksInt (r : DualRow) (wLo wHi Dint : Nat) :
-    List (Nat × List ClassSt) → Nat → List (Nat × Nat × Nat) → Nat → List (Nat × Nat × Nat) →
-    Bool → Bool → (Bool × Bool × List (Nat × Nat × Nat) × List (Nat × Nat × Nat))
-  | [], bestU, accU, _bestG, accG, seenK, seenAnc =>
-    let (_, accU') := pushInt1 Dint 1 2 wHi 1 bestU accU
-    (seenK, seenAnc, accU'.reverse, accG.reverse)
-  | (_, cs) :: rest, bestU, accU, bestG, accG, seenK, seenAnc =>
-    let (sK', sA', bU', aU', bG', aG') :=
-      scanBlockInt r wLo wHi Dint cs bestU accU bestG accG seenK seenAnc
-    scanBlocksInt r wLo wHi Dint rest bU' aU' bG' aG' sK' sA'
-
-def scanBlockPlain (wLo wHi swLo swHi Dint : Nat) :
-    List ClassSt → Nat → List (Nat × Nat × Nat) → Nat × List (Nat × Nat × Nat)
-  | [], bU, aU => (bU, aU)
-  | ⟨_, bjn, bjd, _, _, _, _, M, P, Q⟩ :: rest, bU, aU =>
-    let num :=
-      match Nat.beq P Q with
-      | true => P * SV
-      | false =>
-        match Nat.ble P Q with
-        | true => P * swHi + Q * wHi
-        | false => P * swLo + Q * wLo
-    match Nat.ble (num * bjd) (M * (bU * bjd + Dint * bjn)) with
-    | true => scanBlockPlain wLo wHi swLo swHi Dint rest bU aU
-    | false =>
-      let md := M * bjd
-      let vNew := (num * bjd - M * Dint * bjn + md - 1) / md
-      scanBlockPlain wLo wHi swLo swHi Dint rest vNew ((bjn, bjd, vNew) :: aU)
-
-def scanBlocksOpt (r : DualRow) (wLo wHi swLo swHi Dint : Nat) :
-    List (Nat × List ClassSt) → Nat → List (Nat × Nat × Nat) → Nat → List (Nat × Nat × Nat) →
-    Bool → Bool → (Bool × Bool × List (Nat × Nat × Nat) × List (Nat × Nat × Nat))
-  | [], bestU, accU, _bestG, accG, seenK, seenAnc =>
-    let (_, accU') := pushInt1 Dint 1 2 wHi 1 bestU accU
-    (seenK, seenAnc, accU'.reverse, accG.reverse)
-  | (minJ, cs) :: rest, bestU, accU, bestG, accG, seenK, seenAnc =>
-    match Nat.blt r.k minJ with
-    | true =>
-      let (bU', aU') := scanBlockPlain wLo wHi swLo swHi Dint cs bestU accU
-      scanBlocksOpt r wLo wHi swLo swHi Dint rest bU' aU' bU' aU' seenK seenAnc
-    | false =>
-      match seenK && seenAnc with
-      | true =>
-        let (bU', aU') := scanBlockPlain wLo wHi swLo swHi Dint cs bestU accU
-        scanBlocksOpt r wLo wHi swLo swHi Dint rest bU' aU' bestG accG true true
-      | false =>
-        let (sK', sA', bU', aU', bG', aG') :=
-          scanBlockInt r wLo wHi Dint cs bestU accU bestG accG seenK seenAnc
-        scanBlocksOpt r wLo wHi swLo swHi Dint rest bU' aU' bG' aG' sK' sA'
-
-/-! ## Exact rational scan (only called on the <= 367 zero-slack calls) -/
-
-def pushSurpEx (capN capD Dn Dd sn sd hn hd : Nat)
-    (accSt : Nat × Nat × List (Nat × Nat × Nat × Nat)) :
-    Nat × Nat × List (Nat × Nat × Nat × Nat) :=
-  let (bestN, bestD, acc) := accSt
-  match Nat.blt (sn * capD) (capN * sd) && Nat.blt (sn * hd * Dn) (hn * sd * Dd) with
-  | true =>
-    let surpN := hn * sd * Dd - sn * hd * Dn
-    let surpD := hd * sd * Dd
-    match Nat.blt (bestN * surpD) (surpN * bestD) with
-    | true => (surpN, surpD, (sn, sd, surpN, surpD) :: acc)
-    | false => accSt
-  | false => accSt
-
-def scanUnitExCls (r : DualRow) (Dn Dd wLo wHi swLo swHi Dlo : Nat) :
-    List ClassSt → Nat × Nat × List (Nat × Nat × Nat × Nat) →
-    Nat × Nat × List (Nat × Nat × Nat × Nat)
-  | [], accSt => accSt
-  | c :: rest, accSt =>
-    let accSt' :=
-      match Nat.beq c.j r.k && Nat.ble r.k 342 with
-      | true =>
-        match Nat.beq (c.bjn * r.xd) (r.xn * c.bjd) with
-        | true => pushSurpEx 1 1 Dn Dd c.bjn c.bjd r.vn r.vd accSt
-        | false =>
-          let a1 := pushSurpEx 1 1 Dn Dd c.bjn c.bjd r.un r.ud accSt
-          pushSurpEx 1 1 Dn Dd r.xn r.xd r.vn r.vd a1
-      | false =>
-        match Nat.blt 0 r.anc && Nat.beq c.j r.anc with
-        | true =>
-          let gn := r.yd * c.ubd - r.yn * c.ubd - c.ubn * r.yd
-          let gd := r.yd * c.ubd
-          let bnNum := (r.wd - r.wn) * (gn * c.bjd - c.bjn * gd)
-          let bnDen := r.wd * gd * c.bjd
-          let ancD := (c.dd + c.dn) * bnDen
-          let lowN := c.dd * bnDen - c.dn * bnNum
-          let hiN := c.dd * bnDen + c.dd * bnNum
-          let a1 := pushSurpEx 1 1 Dn Dd c.bjn c.bjd lowN ancD accSt
-          pushSurpEx 1 1 Dn Dd gn gd hiN ancD a1
-        | false =>
-          let num :=
-            match Nat.beq c.P c.Q with
-            | true => c.P * SV
-            | false =>
-              match Nat.ble c.P c.Q with
-              | true => c.P * swHi + c.Q * wHi
-              | false => c.P * swLo + c.Q * wLo
-          match Nat.ble (num * c.bjd) (c.M * Dlo * c.bjn) with
-          | true => accSt
-          | false =>
-            pushSurpEx 1 1 Dn Dd c.bjn c.bjd (c.P * (r.wd - r.wn) + c.Q * r.wn) (c.M * r.wd) accSt
-    scanUnitExCls r Dn Dd wLo wHi swLo swHi Dlo rest accSt'
-
-def scanUnitExBlocks (r : DualRow) (Dn Dd wLo wHi swLo swHi Dlo : Nat) :
-    List (Nat × List ClassSt) → Nat × Nat × List (Nat × Nat × Nat × Nat) →
-    List (Nat × Nat × Nat × Nat)
-  | [], accSt => (pushSurpEx 1 1 Dn Dd 1 2 r.wn r.wd accSt).2.2.reverse
-  | (_, cs) :: rest, accSt =>
-    scanUnitExBlocks r Dn Dd wLo wHi swLo swHi Dlo rest
-      (scanUnitExCls r Dn Dd wLo wHi swLo swHi Dlo cs accSt)
-
-def scanGapExCls (r : DualRow) (Dn Dd : Nat) :
-    List ClassSt → Nat × Nat × List (Nat × Nat × Nat × Nat) →
-    Nat × Nat × List (Nat × Nat × Nat × Nat)
-  | [], accSt => accSt
-  | c :: rest, accSt =>
-    let accSt' :=
-      match Nat.blt c.j r.k with
-      | true => accSt
-      | false =>
-        match Nat.beq c.j r.k && Nat.ble r.k 342 with
-        | true => pushSurpEx r.yn r.yd Dn Dd c.bjn c.bjd r.un r.ud accSt
-        | false =>
-          pushSurpEx r.yn r.yd Dn Dd c.bjn c.bjd (c.P * (r.wd - r.wn) + c.Q * r.wn) (c.M * r.wd) accSt
-    scanGapExCls r Dn Dd rest accSt'
-
-def scanGapExBlocks (r : DualRow) (Dn Dd : Nat) :
-    List (Nat × List ClassSt) → Nat × Nat × List (Nat × Nat × Nat × Nat) →
-    List (Nat × Nat × Nat × Nat)
-  | [], accSt => accSt.2.2.reverse
-  | (_, cs) :: rest, accSt => scanGapExBlocks r Dn Dd rest (scanGapExCls r Dn Dd cs accSt)
-
-/-! ## Row checking & chunk runner -/
-
-def allLpOK (capN capD budInt : Nat) : List (Nat × Nat × Nat) → Bool
-  | [] => true
-  | (sn, sd, v) :: rest =>
-    Nat.ble (capN * v * sd) (budInt * sn * capD) && allLpOK capN capD budInt rest
-
-def solveIntList (entsRaw : List (Nat × Nat × Nat)) (capN capD budInt : Nat)
-    (splitHints? : Option (List (Nat × Nat × Nat))) : Bool :=
-  match entsRaw with
-  | [] => true
-  | _ =>
-    match allLpOK capN capD budInt entsRaw with
-    | true => true
-    | false =>
-      let ents := fastSort rateIntLe 9 entsRaw
-      checkDescInt ents &&
-      match splitHints? with
-      | some hints => splitTailCheck ents capN capD budInt hints
-      | none => bnbGoInt ents capN capD budInt
-
-def solveExactList (kept : List (Nat × Nat × Nat × Nat)) (capN capD budN budD : Nat) : Bool :=
-  match kept with
-  | [] => true
-  | _ =>
-    let sorted := fastSort rateExLe 9 kept
-    checkDescEx sorted && bnbGoExact sorted capN capD budN budD
-
-def popHint (idx : Nat) (isGap : Bool)
-    (exC : List (Nat × Bool)) (spC : List (Nat × Bool × List (Nat × Nat × Nat))) :
-    Bool × Option (List (Nat × Nat × Nat)) × List (Nat × Bool) ×
-      List (Nat × Bool × List (Nat × Nat × Nat)) :=
-  match exC with
-  | (ei, eg) :: exRest =>
-    match Nat.beq ei idx && Bool.beq eg isGap with
-    | true => (true, none, exRest, spC)
-    | false =>
-      match spC with
-      | (si, sg, hs) :: spRest =>
-        match Nat.beq si idx && Bool.beq sg isGap with
-        | true => (false, some hs, exC, spRest)
-        | false => (false, none, exC, spC)
-      | [] => (false, none, exC, [])
-  | [] =>
-    match spC with
-    | (si, sg, hs) :: spRest =>
-      match Nat.beq si idx && Bool.beq sg isGap with
-      | true => (false, some hs, [], spRest)
-      | false => (false, none, [], spC)
-    | [] => (false, none, [], [])
-
-def checkRowG2Core (r : DualRow) (st' : SweepState) (fn fd : Nat)
-    (exU : Bool) (spU : Option (List (Nat × Nat × Nat)))
-    (exG : Bool) (spG : Option (List (Nat × Nat × Nat))) : Bool :=
-  let tnRaw := fn * (st'.tiny.P * (r.wd - r.wn) + st'.tiny.Q * r.wn) * Bd
-  let tdRaw := fd * st'.tiny.M * r.wd * Bn
-  let Dint := (SV * tnRaw + tdRaw - 1) / tdRaw
-  let wLo := (SV * r.wn) / r.wd
-  let wHi := (SV * r.wn + r.wd - 1) / r.wd
-  let swLo := SV - wLo
-  let swHi := SV - wHi
-  -- Check y ≤ b_903 if r.k == 904 using st'.blocks head!
-  let k904OK :=
-    match Nat.beq r.k 904 with
-    | false => true
-    | true =>
-      match st'.blocks with
-      | (_, c0 :: _) :: _ => Nat.beq c0.j 903 && Nat.ble (r.yn * c0.bjd) (c0.bjn * r.yd)
-      | _ => false
-  k904OK &&
-  Nat.ble (Dint * Rd) (Rn * SV) &&
-  Nat.ble ((r.yd * SV + r.yn * Dint) * Rd) (Rn * r.yd * SV) &&
-  let initSeenK := Nat.beq r.k 904
-  let initSeenAnc := Nat.beq r.anc 0
-  let (seenK, seenAnc, unitEnts, gapEnts) :=
-    scanBlocksOpt r wLo wHi swLo swHi Dint st'.blocks 0 [] 0 [] initSeenK initSeenAnc
-  seenK && seenAnc &&
-  (match exU || exG with
-   | false =>
-     let budU := (Rn * SV - Dint * Rd) / Rd
-     let budG := (Rn * r.yd * SV - (r.yd * SV + r.yn * Dint) * Rd) / (Rd * r.yd)
-     solveIntList unitEnts 1 1 budU spU &&
-     (Nat.beq r.k 904 || solveIntList gapEnts r.yn r.yd budG spG)
-   | true =>
-     let (Dn, Dd) := fracRed tnRaw tdRaw
-     Nat.blt 0 Dd &&
-     Nat.ble (Dn * Rd) (Rn * Dd) &&
-     Nat.ble ((r.yd * Dd + r.yn * Dn) * Rd) (Rn * r.yd * Dd) &&
-     let uOK :=
-       match exU with
-       | true =>
-         let Dlo := (SV * Dn) / Dd
-         let uEx := scanUnitExBlocks r Dn Dd wLo wHi swLo swHi Dlo st'.blocks (0, 1, [])
-         solveExactList uEx 1 1 (Rn * Dd - Dn * Rd) (Rd * Dd)
-       | false =>
-         solveIntList unitEnts 1 1 ((Rn * SV - Dint * Rd) / Rd) spU
-     let gOK :=
-       Nat.beq r.k 904 ||
-       match exG with
-       | true =>
-         let gEx := scanGapExBlocks r Dn Dd st'.blocks (0, 1, [])
-         solveExactList gEx r.yn r.yd (Rn * r.yd * Dd - (r.yd * Dd + r.yn * Dn) * Rd) (Rd * r.yd * Dd)
-       | false =>
-         solveIntList gapEnts r.yn r.yd ((Rn * r.yd * SV - (r.yd * SV + r.yn * Dint) * Rd) / (Rd * r.yd)) spG
-     uOK && gOK)
-
-def checkG2ChunkAux :
-    Nat → List DualRow → SweepState → List EvItem → Nat → Nat → Nat →
-    List (Nat × Nat × Nat) → List (Nat × Bool) → List (Nat × Bool × List (Nat × Nat × Nat)) →
-    Option (Nat × SweepState × Nat × Nat × Nat)
-  | idx, [], st, _evs, evIdx, prevYn, prevYd, _tinyC, _exC, _spC =>
-    some (idx, st, evIdx, prevYn, prevYd)
-  | idx, r :: rest, st, evs, evIdx, prevYn, prevYd, tinyC, exC, spC =>
-    let (fn, fd, tinyC') :=
-      match tinyC with
-      | (ti, fn', fd') :: tr => match Nat.beq ti idx with | true => (fn', fd', tr) | false => (1, 1, tinyC)
-      | [] => (1, 1, [])
-    match consumeEvs r.xn r.xd st evs evIdx with
-    | none => none
-    | some (st', todo', evIdx') =>
-      match checkBasicRow r prevYn prevYd fn fd todo' with
-      | false => none
-      | true =>
-        let (exU, spU, ex1, sp1) := popHint idx false exC spC
-        let (exG, spG, ex2, sp2) :=
-          match Nat.beq r.k 904 with | true => (false, none, ex1, sp1) | false => popHint idx true ex1 sp1
-        match checkRowG2Core r st' fn fd exU spU exG spG with
-        | false => none
-        | true => checkG2ChunkAux (idx + 1) rest st' todo' evIdx' r.yn r.yd tinyC' ex2 sp2
-
-def checkG2Chunk (startPt endPt : ChunkPt) : Bool :=
-  match applyChunkPt startPt with
-  | none => false
-  | some st0 =>
-    let rows := (dualsList.drop startPt.startIdx).take (endPt.startIdx - startPt.startIdx)
-    let tinyC := tinyFList.dropWhile (fun t => Nat.blt t.1 startPt.startIdx)
-    let exC := exactCalls.dropWhile (fun t => Nat.blt t.1 startPt.startIdx)
-    let spC := splitHintsList.dropWhile (fun t => Nat.blt t.1 startPt.startIdx)
-    match checkG2ChunkAux startPt.startIdx rows st0 (evList.drop startPt.evIdx) startPt.evIdx
-        startPt.prevYn startPt.prevYd tinyC exC spC with
-    | none => false
-    | some (endIdx, stEnd, evIdxEnd, ynEnd, ydEnd) =>
-      Nat.beq endIdx endPt.startIdx &&
-      Nat.beq evIdxEnd endPt.evIdx &&
-      Nat.beq ynEnd endPt.prevYn &&
-      Nat.beq ydEnd endPt.prevYd &&
-      (extractClsPQ stEnd.blocks == endPt.clsPQ) &&
-      (stEnd.tiny.P == endPt.tinyPQ.1 && stEnd.tiny.Q == endPt.tinyPQ.2)
-
-def checkG2ChunkFast (startPt endPt : ChunkPt) : Bool :=
-  match applyChunkPtFast startPt with
-  | none => false
-  | some st0 =>
-    let rows := (dualsList.drop startPt.startIdx).take (endPt.startIdx - startPt.startIdx)
-    let tinyC := tinyFList.dropWhile (fun t => Nat.blt t.1 startPt.startIdx)
-    let exC := exactCalls.dropWhile (fun t => Nat.blt t.1 startPt.startIdx)
-    let spC := splitHintsList.dropWhile (fun t => Nat.blt t.1 startPt.startIdx)
-    match checkG2ChunkAux startPt.startIdx rows st0 (evListData.drop startPt.evIdx) startPt.evIdx
-        startPt.prevYn startPt.prevYd tinyC exC spC with
-    | none => false
-    | some (endIdx, stEnd, evIdxEnd, ynEnd, ydEnd) =>
-      Nat.beq endIdx endPt.startIdx &&
-      Nat.beq evIdxEnd endPt.evIdx &&
-      Nat.beq ynEnd endPt.prevYn &&
-      Nat.beq ydEnd endPt.prevYd &&
-      (extractClsPQ stEnd.blocks == endPt.clsPQ) &&
-      (stEnd.tiny.P == endPt.tinyPQ.1 && stEnd.tiny.Q == endPt.tinyPQ.2)
-
-theorem checkG2ChunkFast_eq (hevs : evList = evListData) (hinit : initSweepState = initSweepData)
-    (startPt endPt : ChunkPt) :
-    checkG2ChunkFast startPt endPt = checkG2Chunk startPt endPt := by
-  unfold checkG2ChunkFast checkG2Chunk applyChunkPtFast applyChunkPt
-  rw [← hevs, ← hinit]
 
 /-! ## Section 1: Surplus-based Pricing Reduction -/
 
@@ -2153,6 +1189,22 @@ lemma foldl_pq_tiny : ∀ (items : List (Nat × Nat × Nat × Nat)) (p qv : Nat)
     · rw [foldl_pq_tiny items]
       ext <;> simp; omega
 
+private lemma foldl_pq_gen {α : Type*} (pred : α → Bool) (w : α → Nat)
+    (step : Nat × Nat → α → Nat × Nat)
+    (hstep : ∀ pq e, step pq e = if pred e then (pq.1, pq.2 + w e) else (pq.1 + w e, pq.2 + w e)) :
+    ∀ (items : List α) (p qv : Nat),
+      items.foldl step (p, qv) =
+        (p + (items.map (fun e => if pred e then 0 else w e)).sum,
+         qv + (items.map w).sum)
+  | [], _, _ => by simp
+  | e :: items, p, qv => by
+    simp only [List.foldl_cons, List.map_cons, List.sum_cons, hstep (p, qv) e]
+    cases h : pred e
+    · simp only [Bool.false_eq_true, ↓reduceIte, foldl_pq_gen pred w step hstep items]
+      ext <;> simp <;> omega
+    · simp only [↓reduceIte, foldl_pq_gen pred w step hstep items]
+      ext <;> simp; omega
+
 lemma checkAllRowsAux_spec : ∀ (bRest : List (Nat × Nat)) (bPrev : Nat × Nat) (j0 : Nat)
     (pRest : List (Nat × Nat × List (Nat × Nat × Nat × Nat))),
     checkAllRowsAux bPrev j0 pRest bRest = true →
@@ -2787,14 +1839,15 @@ lemma rowEvsAux_perm (j : Nat) (bp : Nat × Nat) : ∀ idx items acc,
       (items.map (fun e => mkVolEv j (rowVol j bp e) e.2.2.2) ++ acc.map (·.1))
   | _, [], _ => by simp [rowEvsAux]
   | idx, e :: rest, acc => by
-    have hvol : (match Nat.beq j 904 with
-        | true => resL.getD (e.1 - 1) (0, 1)
-        | false => (e.1 * bp.1, bp.2)) = rowVol j bp e := by
-      unfold rowVol; cases Nat.beq j 904 <;> rfl
     have ih := rowEvsAux_perm j bp (idx + 1) rest
       ((mkVolEv j (rowVol j bp e) e.2.2.2, j, idx) :: acc)
-    simp only [rowEvsAux, hvol, List.map_cons] at ih ⊢
-    exact ih.trans List.perm_middle
+    unfold rowEvsAux; dsimp +zetaHave only
+    unfold rowVol at ih ⊢
+    cases hj : Nat.beq j 904
+    · simp only [hj, Bool.false_eq_true, ↓reduceIte, List.map_cons] at ih ⊢
+      exact ih.trans List.perm_middle
+    · simp only [hj, ↓reduceIte, List.map_cons] at ih ⊢
+      exact ih.trans List.perm_middle
 
 lemma canonEvsAux_perm : ∀ (bRest : List (Nat × Nat)) (bPrev : Nat × Nat) (j0 : Nat)
     (pRest : List (Nat × Nat × List (Nat × Nat × Nat × Nat))) (evAcc : List (EvItem × Nat × Nat)),
@@ -3008,8 +2061,9 @@ lemma initSweepAux_spec : ∀ (bRest : List (Nat × Nat)) (bPrev : Nat × Nat) (
               let vr := resL.getD (e.1 - 1) (0, 1)
               if Nat.blt vr.2 (2 * vr.1) then 0 else e.2.2.2)).sum ∧
           (mkTinySt D items).Q = ((classRow 904).2.map (·.2.2.2)).sum := by
-        unfold mkTinySt
-        rw [foldl_pq_tiny items 0 0, hcr]
+        unfold mkTinySt; dsimp +zetaHave only
+        rw [foldl_pq_gen (fun e => let vr := resL.getD (e.1 - 1) (0, 1); Nat.blt vr.2 (2 * vr.1))
+          (·.2.2.2) _ (fun pq e => by dsimp +zetaHave only; cases Nat.blt _ _ <;> simp) items 0 0, hcr]
         simp
       refine ⟨hkeys, hsplit, ?_, ?_, hpq.1, hpq.2⟩
       · rw [hflat]; exact haccVal
@@ -3063,8 +2117,9 @@ lemma initSweepAux_spec : ∀ (bRest : List (Nat × Nat)) (bPrev : Nat × Nat) (
             (items'.map (fun e => if Nat.blt bp.2 (2 * (e.1 * bp.1)) then 0 else e.2.2.2)).sum) ∧
           cNew.Q = ((classRow cNew.j).2.map (·.2.2.2)).sum := by
         rw [hcNew_j, hcr, ← hbPrev]
-        dsimp only [cNew, mkClassSt]
-        rw [foldl_pq_step bPrev items 0 0]
+        dsimp +zetaHave only [cNew, mkClassSt]
+        rw [foldl_pq_gen (fun e => Nat.blt bPrev.2 (2 * (e.1 * bPrev.1)))
+          (·.2.2.2) _ (fun pq e => by cases Nat.blt _ _ <;> simp) items 0 0]
         simp
       have haccVal' : ∀ c ∈ cNew :: acc, initClassValid c ∧
           c.P = (let items := (classRow c.j).2; let bp := bL.getD (c.j - 1) (0, 1)
@@ -5575,24 +4630,13 @@ lemma scanBlockPlain_eq_above (r : DualRow) (wLo wHi swLo swHi Dint : Nat)
     have hlt2 : Nat.blt (c.bjn * r.yd) (r.yn * c.bjd) = true := Nat.ble_eq.mpr hc.2
     rcases c with ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩
     dsimp only at hlt1 hlt2
-    dsimp only [scanBlockInt, scanBlockPlain]
+    dsimp only [scanBlockInt]
     rw [hlt1]; dsimp only
     rw [hlt2]; dsimp only
-    have hnum := num_eq_pq wLo wHi swLo swHi P Q hwHi hswLo hswHi
-    dsimp only at hnum
-    rw [hnum]
-    unfold pushInt1
-    dsimp only
-    cases hble : Nat.ble
-      ((P * (SV - match Nat.ble P Q with | true => wHi | false => wLo) +
-        Q * match Nat.ble P Q with | true => wHi | false => wLo) * bjd)
-      (M * (bU * bjd + Dint * bjn))
-    · dsimp only
-      exact scanBlockPlain_eq_above r wLo wHi swLo swHi Dint hwHi hswLo hswHi
-        rest _ _ _ _ sK sA (fun c' hc' => hprops c' (by simp [hc'])) (fun _ => ⟨rfl, rfl⟩)
-    · dsimp only
-      exact scanBlockPlain_eq_above r wLo wHi swLo swHi Dint hwHi hswLo hswHi
-        rest bU aU bU aU sK sA (fun c' hc' => hprops c' (by simp [hc'])) (fun _ => ⟨rfl, rfl⟩)
+    rw [scanBlockPlain_cons_eq_push wLo wHi swLo swHi Dint hwHi hswLo hswHi]
+    dsimp +zetaHave only
+    exact scanBlockPlain_eq_above r wLo wHi swLo swHi Dint hwHi hswLo hswHi
+      rest _ _ _ _ sK sA (fun c' hc' => hprops c' (by simp [hc'])) (fun _ => ⟨rfl, rfl⟩)
 
 lemma scanBlockPlain_eq_below (r : DualRow) (wLo wHi swLo swHi Dint : Nat)
     (hwHi : wHi ≤ SV) (hswLo : swLo = SV - wLo) (hswHi : swHi = SV - wHi) :
@@ -5620,25 +4664,14 @@ lemma scanBlockPlain_eq_below (r : DualRow) (wLo wHi swLo swHi Dint : Nat)
         have := hc.2 ha0; omega
     rcases c with ⟨j, bjn, bjd, ubn, ubd, dn, dd, M, P, Q⟩
     dsimp only at hlt1 heq1 hanc1
-    dsimp only [scanBlockInt, scanBlockPlain]
+    dsimp only [scanBlockInt]
     rw [hlt1]; dsimp only
     rw [heq1]; dsimp only
     rw [hanc1]; dsimp only
-    have hnum := num_eq_pq wLo wHi swLo swHi P Q hwHi hswLo hswHi
-    dsimp only at hnum
-    rw [hnum]
-    unfold pushInt1
-    dsimp only
-    cases hble : Nat.ble
-      ((P * (SV - match Nat.ble P Q with | true => wHi | false => wLo) +
-        Q * match Nat.ble P Q with | true => wHi | false => wLo) * bjd)
-      (M * (bU * bjd + Dint * bjn))
-    · dsimp only
-      exact scanBlockPlain_eq_below r wLo wHi swLo swHi Dint hwHi hswLo hswHi
-        rest _ _ bG aG (fun c' hc' => hprops c' (by simp [hc']))
-    · dsimp only
-      exact scanBlockPlain_eq_below r wLo wHi swLo swHi Dint hwHi hswLo hswHi
-        rest bU aU bG aG (fun c' hc' => hprops c' (by simp [hc']))
+    rw [scanBlockPlain_cons_eq_push wLo wHi swLo swHi Dint hwHi hswLo hswHi]
+    dsimp +zetaHave only
+    exact scanBlockPlain_eq_below r wLo wHi swLo swHi Dint hwHi hswLo hswHi
+      rest _ _ bG aG (fun c' hc' => hprops c' (by simp [hc']))
 
 lemma scanBlocksOpt_meta (r : DualRow) (wLo wHi swLo swHi Dint : Nat) :
     ∀ blocks bU aU bG aG sK sA,
@@ -6089,12 +5122,8 @@ lemma scanUnitExCls_sound (hrows : checkAllRowsOK = true)
           · rfl
           · rfl
           · exact absurd ⟨Nat.ble_eq.mp h1, Nat.eq_of_beq_eq_true h2⟩ hanc_match
-        rw [hanc_b]; dsimp only
-        set num := match Nat.beq c.P c.Q with
-          | true => c.P * SV
-          | false => match Nat.ble c.P c.Q with
-            | true => c.P * swHi + c.Q * wHi
-            | false => c.P * swLo + c.Q * wLo
+        rw [hanc_b]; dsimp +zetaHave only
+        set num := unitExNum c wLo wHi swLo swHi
         by_cases hskip : num * c.bjd ≤ c.M * Dlo * c.bjn
         · have hbl_skip : Nat.ble (num * c.bjd) (c.M * Dlo * c.bjn) = true := Nat.ble_eq.mpr hskip
           rw [hbl_skip]; dsimp only
@@ -6119,8 +5148,15 @@ lemma scanUnitExCls_sound (hrows : checkAllRowsOK = true)
             have hwu_le := (wLo_wHi_le_SV r.wn r.wd hwd_pos hw_le).2
             have hnum_eq : num =
                 c.P * (SV - match Nat.ble c.P c.Q with | true => wHi | false => wLo) +
-                c.Q * (match Nat.ble c.P c.Q with | true => wHi | false => wLo) :=
-              num_eq_pq wLo wHi swLo swHi c.P c.Q (hwHi ▸ hwu_le) hswLo hswHi
+                c.Q * (match Nat.ble c.P c.Q with | true => wHi | false => wLo) := by
+              dsimp only [num, unitExNum]
+              cases h1 : Nat.beq c.P c.Q <;> cases h2 : Nat.ble c.P c.Q <;> dsimp only
+              · rw [hswLo]
+              · rw [hswHi]
+              · exact absurd (Nat.ble_eq.mpr (le_of_eq (Nat.eq_of_beq_eq_true h1))) (by simp [h2])
+              · have heq := Nat.eq_of_beq_eq_true h1
+                rw [heq, show c.Q * SV = c.Q * (SV - wHi) + c.Q * wHi by
+                  rw [← Nat.mul_add, Nat.sub_add_cancel (hwHi ▸ hwu_le)]]
             have hwu := w_int_upper_sound c.P c.Q r.wn r.wd hwd_pos hw_le
             dsimp only at hwu
             have hM_pos : 0 < c.M := hcv.2.2.2.2.2.1
@@ -7112,11 +6148,9 @@ theorem checkG2ChunkAux_sound (hrows : checkAllRowsOK = true) :
     linarith
   | r :: rest, idx, st, done, evs, evIdx, prevYn, prevYd, tinyC, exC, spC, endIdx, stEnd, evIdxEnd, ynEnd, ydEnd,
       hprevYd, hinv, hdone, hok => by
-    unfold checkG2ChunkAux at hok
-    dsimp only at hok
-    set tf := match tinyC with
-      | (ti, fn', fd') :: tr => match Nat.beq ti idx with | true => (fn', fd', tr) | false => (1, 1, tinyC)
-      | [] => (1, 1, [])
+    rw [checkG2ChunkAux_cons] at hok
+    dsimp +zetaHave only at hok
+    set tf := nextTinyF idx tinyC
     set fn := tf.1
     set fd := tf.2.1
     set tinyC' := tf.2.2
@@ -7124,17 +6158,17 @@ theorem checkG2ChunkAux_sound (hrows : checkAllRowsOK = true) :
     | none => rw [hcons] at hok; simp at hok
     | some consRes =>
       rcases consRes with ⟨st', todo', evIdx'⟩
-      rw [hcons] at hok; dsimp only at hok
+      rw [hcons] at hok; dsimp +zetaHave only at hok
       cases hbas : checkBasicRow r prevYn prevYd fn fd todo' with
       | false => rw [hbas] at hok; simp at hok
       | true =>
-        rw [hbas] at hok; dsimp only at hok
+        rw [hbas] at hok; simp only [↓reduceIte] at hok
         set phU := popHint idx false exC spC
         set exU := phU.1
         set spU := phU.2.1
         set ex1 := phU.2.2.1
         set sp1 := phU.2.2.2
-        set phG := match Nat.beq r.k 904 with | true => (false, none, ex1, sp1) | false => popHint idx true ex1 sp1
+        set phG := if Nat.beq r.k 904 then (false, none, ex1, sp1) else popHint idx true ex1 sp1
         set exG := phG.1
         set spG := phG.2.1
         set ex2 := phG.2.2.1
@@ -7142,7 +6176,7 @@ theorem checkG2ChunkAux_sound (hrows : checkAllRowsOK = true) :
         cases hcore : checkRowG2Core r st' fn fd exU spU exG spG with
         | false => rw [hcore] at hok; simp at hok
         | true =>
-          rw [hcore] at hok; dsimp only at hok
+          rw [hcore] at hok; simp only [↓reduceIte] at hok
           have hbf := chkBasicRow_facts r prevYn prevYd fn fd todo' hbas
           rcases hbf with ⟨hxpos, hypos, _, _, _, _, hxy_nat, hprev_eq, _, _, _, _, _, htodo_hd, _, _⟩
           have hprev_div : (prevYn : ℝ) / prevYd = (r.xn : ℝ) / r.xd := by
@@ -7287,5 +6321,142 @@ theorem G2Span_trans {E : Finset ℝ} {a b c : ChunkPt}
   rcases lt_or_gt_of_ne hne with hlt | hgt
   · exact hcov1 t ht_lo hlt htE
   · exact hcov2 t hgt ht_hi htE
+
+private theorem list_take_add {α : Type*} : ∀ (l : List α) (a b : Nat),
+    l.take (a + b) = l.take a ++ (l.drop a).take b
+  | l, 0, b => by simp
+  | [], a + 1, b => by simp [Nat.succ_add]
+  | x :: xs, a + 1, b => by
+    simp only [Nat.succ_add, List.take_succ_cons, List.drop_succ_cons, List.cons_append]
+    exact congrArg (x :: ·) (list_take_add xs a b)
+
+/-- Slice-level interval coverage inside one base checkpoint, indexed by row offsets `[off1, off2)`. -/
+def G2SliceSpan (E : Finset ℝ) (basePt : ChunkPt) (off1 off2 : Nat) : Prop :=
+  ∀ st0 st1 todo1 ei1 yn1 yd1,
+    applyChunkPt basePt = some st0 →
+    skipRows ((dualsList.drop basePt.startIdx).take off1) st0 (evList.drop basePt.evIdx)
+      basePt.evIdx basePt.prevYn basePt.prevYd = some (st1, todo1, ei1, yn1, yd1) →
+    todo1 = evList.drop ei1 →
+    SweepInv st1 (evList.take ei1) (evList.drop ei1) →
+    ei1 ≤ evList.length →
+    0 < yd1 →
+    (∀ e ∈ evList.take ei1, (e.bpn : ℝ) / e.bpd ≤ (yn1 : ℝ) / yd1) →
+    ∃ st2 todo2 ei2 yn2 yd2,
+      skipRows ((dualsList.drop basePt.startIdx).take off2) st0 (evList.drop basePt.evIdx)
+        basePt.evIdx basePt.prevYn basePt.prevYd = some (st2, todo2, ei2, yn2, yd2) ∧
+      todo2 = evList.drop ei2 ∧
+      SweepInv st2 (evList.take ei2) (evList.drop ei2) ∧
+      ei2 ≤ evList.length ∧
+      0 < yd2 ∧
+      (∀ e ∈ evList.take ei2, (e.bpn : ℝ) / e.bpd ≤ (yn2 : ℝ) / yd2) ∧
+      (∀ t : ℝ, (yn1 : ℝ) / yd1 < t → t < (yn2 : ℝ) / yd2 → t ∉ E →
+        ∃ rp : RowParams, RowValid tbl t rp ∧
+          ∀ B : List Item, load B ≤ 1 → weightOf (wt tbl t rp) B ≤ (Rn : ℝ) / Rd)
+
+theorem G2SliceSpan_of_slice (hrows : checkAllRowsOK = true)
+    (hevs : evList = evListData) (hinit : initSweepState = initSweepData)
+    {E : Finset ℝ} (hduals : ∀ r ∈ dualsList, (r.yn : ℝ) / r.yd ∈ E)
+    (basePt : ChunkPt) (off count : Nat) (hchk : checkG2Slice basePt off count = true) :
+    G2SliceSpan E basePt off (off + count) := by
+  intro st0 st1 todo1 ei1 yn1 yd1 happly0 hskip1 htodo1 hinv1 _hidx1 hyd1 hdone1
+  unfold checkG2Slice at hchk
+  rw [applyChunkPtFast_eq hinit, happly0] at hchk; dsimp only at hchk
+  rw [← hevs, hskip1] at hchk; dsimp only at hchk
+  set rows := (dualsList.drop (basePt.startIdx + off)).take count
+  set tinyC := tinyFList.dropWhile (fun t => Nat.blt t.1 (basePt.startIdx + off))
+  set exC := exactCalls.dropWhile (fun t => Nat.blt t.1 (basePt.startIdx + off))
+  set spC := splitHintsList.dropWhile (fun t => Nat.blt t.1 (basePt.startIdx + off))
+  cases haux : checkG2ChunkAux (basePt.startIdx + off) rows st1 todo1 ei1 yn1 yd1 tinyC exC spC with
+  | none => rw [haux] at hchk; simp at hchk
+  | some res =>
+    rcases res with ⟨endIdx, st2, ei2, yn2, yd2⟩
+    obtain ⟨todo2', hskip_rows, _⟩ :=
+      checkG2ChunkAux_eq_skipRows (basePt.startIdx + off) rows st1 todo1 ei1 yn1 yd1
+        tinyC exC spC endIdx st2 ei2 yn2 yd2 haux
+    have htodo2 : todo2' = evList.drop ei2 :=
+      skipRows_drop evList rows st1 ei1 yn1 yd1 st2 todo2' ei2 yn2 yd2 (htodo1 ▸ hskip_rows)
+    have hskip2 :
+        skipRows ((dualsList.drop basePt.startIdx).take (off + count)) st0 (evList.drop basePt.evIdx)
+          basePt.evIdx basePt.prevYn basePt.prevYd = some (st2, todo2', ei2, yn2, yd2) := by
+      rw [list_take_add, List.drop_drop]
+      rw [skipRows_append, hskip1]
+      dsimp only [Option.bind]
+      exact hskip_rows
+    rw [htodo1] at haux
+    obtain ⟨extra, todoEnd, hevs_eq, hevIdx_eq, hyd2, hinv2, hdone2, hcov⟩ :=
+      checkG2ChunkAux_sound hrows rows (basePt.startIdx + off) st1 (evList.take ei1) (evList.drop ei1)
+        ei1 yn1 yd1 tinyC exC spC endIdx st2 ei2 yn2 yd2 hyd1 hinv1 hdone1 haux
+    obtain ⟨htake, hdrop⟩ := list_take_drop_split evList extra todoEnd ei1 hevs_eq
+    rw [← hevIdx_eq] at htake hdrop
+    rw [htake, hdrop] at hinv2
+    rw [htake] at hdone2
+    have hei2_le : ei2 ≤ evList.length := by
+      have hlen : extra.length + todoEnd.length = (evList.drop ei1).length := by
+        rw [← List.length_append, ← hevs_eq]
+      rw [List.length_drop] at hlen
+      omega
+    refine ⟨st2, todo2', ei2, yn2, yd2, hskip2, htodo2, hinv2, hei2_le, hyd2, hdone2, fun t ht_lo ht_hi htE => ?_⟩
+    exact hcov t ht_lo ht_hi (fun r hr heq => htE (heq ▸ hduals r (List.mem_of_mem_drop (List.mem_of_mem_take hr))))
+
+theorem G2SliceSpan_trans {E : Finset ℝ} {basePt : ChunkPt} {a b c : Nat}
+    (hb : 0 < b) (hduals : ∀ r ∈ dualsList, (r.yn : ℝ) / r.yd ∈ E)
+    (hab : G2SliceSpan E basePt a b) (hbc : G2SliceSpan E basePt b c) :
+    G2SliceSpan E basePt a c := by
+  intro st0 st1 todo1 ei1 yn1 yd1 happly0 hskip1 htodo1 hinv1 hidx1 hyd1 hdone1
+  obtain ⟨st_b, todo_b, ei_b, yn_b, yd_b, hskip_b, htodo_b, hinv_b, hidx_b, hyd_b, hdone_b, hcov1⟩ :=
+    hab st0 st1 todo1 ei1 yn1 yd1 happly0 hskip1 htodo1 hinv1 hidx1 hyd1 hdone1
+  obtain ⟨st2, todo2, ei2, yn2, yd2, hskip2, htodo2, hinv2, hidx2, hyd2, hdone2, hcov2⟩ :=
+    hbc st0 st_b todo_b ei_b yn_b yd_b happly0 hskip_b htodo_b hinv_b hidx_b hyd_b hdone_b
+  refine ⟨st2, todo2, ei2, yn2, yd2, hskip2, htodo2, hinv2, hidx2, hyd2, hdone2, fun t ht_lo ht_hi htE => ?_⟩
+  cases htake : (dualsList.drop basePt.startIdx).take b with
+  | nil =>
+    have hnil : dualsList.drop basePt.startIdx = [] := by
+      cases hdr : dualsList.drop basePt.startIdx with
+      | nil => rfl
+      | cons x xs =>
+        rw [hdr] at htake
+        rcases Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hb) with ⟨b', rfl⟩
+        simp at htake
+    have hskip_b' := hskip_b
+    have hskip2' := hskip2
+    rw [htake] at hskip_b'
+    rw [hnil, List.take_nil] at hskip2'
+    simp only [skipRows, Option.some.injEq, Prod.mk.injEq] at hskip_b' hskip2'
+    rcases hskip_b' with ⟨_, _, _, hyn_b, hyd_b'⟩
+    rcases hskip2' with ⟨_, _, _, hyn2, hyd2'⟩
+    subst hyn_b hyd_b' hyn2 hyd2'
+    exact hcov1 t ht_lo ht_hi htE
+  | cons r0 rs =>
+    have hskip_b' := hskip_b
+    rw [htake] at hskip_b'
+    obtain ⟨r, hmem, hyn_r, hyd_r⟩ :=
+      skipRows_last_mem (r0 :: rs) (List.cons_ne_nil _ _) st0 (evList.drop basePt.evIdx)
+        basePt.evIdx basePt.prevYn basePt.prevYd st_b todo_b ei_b yn_b yd_b hskip_b'
+    have hr_duals : r ∈ dualsList :=
+      List.mem_of_mem_drop (List.mem_of_mem_take (htake ▸ hmem))
+    have hmemE : (yn_b : ℝ) / yd_b ∈ E := by rw [hyn_r, hyd_r]; exact hduals r hr_duals
+    have hne : t ≠ (yn_b : ℝ) / yd_b := fun h => htE (h ▸ hmemE)
+    rcases lt_or_gt_of_ne hne with hlt | hgt
+    · exact hcov1 t ht_lo hlt htE
+    · exact hcov2 t hgt ht_hi htE
+
+theorem G2Span_of_slices (hevs : evList = evListData) (hinit : initSweepState = initSweepData)
+    {E : Finset ℝ} (basePt endPt : ChunkPt)
+    (hspan : G2SliceSpan E basePt 0 (endPt.startIdx - basePt.startIdx))
+    (hend : checkG2EndPt basePt endPt = true) :
+    G2Span E basePt endPt := by
+  intro st0 happly0 hinv0 hidx0 hyd0 hdone0
+  obtain ⟨stEnd, todoEnd, eiEnd, ynEnd, ydEnd, hskipEnd, _, hinvEnd, heiEnd_le, hydEnd, hdoneEnd, hcov⟩ :=
+    hspan st0 st0 (evList.drop basePt.evIdx) basePt.evIdx basePt.prevYn basePt.prevYd
+      happly0 rfl rfl hinv0 hidx0 hyd0 hdone0
+  unfold checkG2EndPt at hend
+  rw [applyChunkPtFast_eq hinit, happly0] at hend; dsimp only at hend
+  rw [← hevs, hskipEnd] at hend; dsimp only at hend
+  simp only [Bool.and_eq_true, Nat.beq_eq, beq_iff_eq] at hend
+  rcases hend with ⟨⟨⟨⟨⟨_, hevIdx⟩, hyn⟩, hyd⟩, hclsPQ⟩, hP, hQ⟩
+  subst hevIdx hyn hyd
+  have happlyEnd : applyChunkPt endPt = some stEnd :=
+    applyChunkPt_eq_of_extract stEnd endPt hinvEnd.1 hinvEnd.2.1 hclsPQ (Prod.ext hP hQ)
+  exact ⟨stEnd, happlyEnd, hinvEnd, heiEnd_le, hydEnd, hdoneEnd, hcov⟩
 
 end C94.Cert

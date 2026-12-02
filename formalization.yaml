@@ -14,10 +14,11 @@ project:
     statement surface in Challenge.lean imports only Mathlib and defines
     Constant94a.Item, load, IsPacking, OPT, OnlineAlg, and Constant94a.C94. The
     proof combines the online multi-container Advanced Harmonic algorithm (v4),
-    quota invariants, a threshold-separating charging scheme, and 37 balanced
-    decide +kernel sub-chunks across five parallel modules checking 2,322 dual
-    intervals across [0, 1/2]. Only the standard axioms propext, Quot.sound,
-    and Classical.choice are used.
+    quota invariants, a threshold-separating charging scheme, and 35 sliced
+    regular base spans (295 kernel-checked slices) plus decomposed row 2321
+    across five zero-Mathlib parallel modules checking 2,322 dual intervals
+    across [0, 1/2]. Only the standard axioms propext, Quot.sound, and
+    Classical.choice are used.
   authors:
     - "Will Kirschenman"
   license: "Apache-2.0"
@@ -78,9 +79,10 @@ related_formalizations:
     relationship: "supersedes"
     note: >-
       Standalone Lean v4.36.0 Palomar-structured port with explicit module
-      headers, pricing certificate split into 37 balanced kernel-checked
-      sub-chunks across five parallel modules, and challenge/solution
-      separation.
+      headers, zero-Mathlib executable pricing checker separated from Mathlib
+      soundness proofs, pricing certificate split into 35 sliced regular base
+      spans (295 slices) plus decomposed row 2321 across five parallel modules,
+      and challenge/solution separation.
 
 status:
   scope: >-

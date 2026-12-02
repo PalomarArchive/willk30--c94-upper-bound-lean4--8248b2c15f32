@@ -36,12 +36,6 @@ lemma q_lt_of {a b : ℕ × ℕ} (ha : 0 < a.2) (hb : 0 < b.2) (h : b.1 * a.2 < 
   rw [div_lt_div_iff₀ (by exact_mod_cast hb) (by exact_mod_cast ha)]
   exact_mod_cast h
 
-/-- Strictly decreasing consecutive pairs with positive denominators. -/
-def antiB : List (ℕ × ℕ) → Bool
-  | a :: b :: rest => decide (b.1 * a.2 < a.1 * b.2) && decide (0 < a.2) && decide (0 < b.2) &&
-      antiB (b :: rest)
-  | _ => true
-
 theorem antiB_spec : ∀ (l : List (ℕ × ℕ)), antiB l = true → ∀ j, j + 1 < l.length →
     q (l.getD (j + 1) (0, 1)) < q (l.getD j (0, 1))
   | a :: b :: rest, h, 0, _ => by
@@ -85,12 +79,6 @@ theorem sum_lookup : ∀ (r : List (ℕ × ℕ × ℕ × ℕ)), (r.map (·.1)).N
       have hne : e.1 ≠ i := fun h => hnd.1 (h ▸ List.mem_toFinset.1 hi)
       simp [lookup, hne]
     rw [h1, h2, sum_lookup r hnd.2]
-
-/-- A row is valid: common denominator `D > 0`, `n·D = s·d`, `Σ s = D`, distinct types. -/
-def rowOK (g : ℕ × List (ℕ × ℕ × ℕ × ℕ)) : Bool :=
-  decide (0 < g.1) &&
-  g.2.all (fun e => decide (0 < e.2.2.1) && decide (e.2.1 * g.1 = e.2.2.2 * e.2.2.1)) &&
-  decide ((g.2.map (·.2.2.2)).sum = g.1) && decide ((g.2.map (·.1)).Nodup)
 
 lemma sum_q_eq (D : ℕ) (hD : 0 < D) : ∀ l : List (ℕ × ℕ × ℕ × ℕ),
     (∀ e ∈ l, 0 < e.2.2.1 ∧ e.2.1 * D = e.2.2.2 * e.2.2.1) →
@@ -140,26 +128,92 @@ noncomputable def tbl : Table where
 
 /-! ## Kernel-evaluated checks -/
 
+def propKeysOK : Nat → List (Nat × Nat × List (Nat × Nat × Nat × Nat)) → Bool
+  | _, [] => true
+  | j, g :: rest => Nat.beq g.1 j && propKeysOK (j + 1) rest
+
+def checkPropKeys : Bool :=
+  Nat.beq propL.length 903 && propKeysOK 2 propL
+
+theorem checkPropKeys_ok : checkPropKeys = true := by decide +kernel
+
+lemma hpropKeys : propL.length = 903 ∧ propKeysOK 2 propL = true := by
+  have h := checkPropKeys_ok
+  simp only [checkPropKeys, Bool.and_eq_true, Nat.beq_eq] at h
+  exact h
+
+private lemma find?_of_propKeysOK :
+    ∀ (k : Nat) (l : List (Nat × Nat × List (Nat × Nat × Nat × Nat))),
+      propKeysOK k l = true → ∀ (i : Nat) (hi : i < l.length),
+        l.find? (fun g => decide (g.1 = k + i)) = some l[i]
+  | _, [], _, _, hi => absurd hi (Nat.not_lt_zero _)
+  | k, g :: rest, hk, 0, _ => by
+      simp only [propKeysOK, Bool.and_eq_true, Nat.beq_eq] at hk
+      simp [List.find?, hk.1]
+  | k, g :: rest, hk, i + 1, hi => by
+      simp only [propKeysOK, Bool.and_eq_true, Nat.beq_eq] at hk
+      have hne : g.1 ≠ k + (i + 1) := by omega
+      have hrec := find?_of_propKeysOK (k + 1) rest hk.2 i (by simpa using hi)
+      have hadd : k + 1 + i = k + (i + 1) := by omega
+      rw [hadd] at hrec
+      simp [List.find?, hne, hrec]
+
+lemma classRow_eq_getElem {j : ℕ} (hj2 : 2 ≤ j) (hjM : j ≤ 904) :
+    classRow j = (propL[j - 2]'(by rw [hpropKeys.1]; omega)).2 := by
+  have hj_eq : j = 2 + (j - 2) := by omega
+  have hfind := find?_of_propKeysOK 2 propL hpropKeys.2 (j - 2) (by rw [hpropKeys.1]; omega)
+  rw [← hj_eq] at hfind
+  unfold classRow
+  rw [hfind]
+  rfl
+
 def checkB : Bool :=
   antiB bL && bL.all (fun p => decide (0 < p.2)) && decide (bL.length = 904) &&
   decide (bL.getD 0 (0, 1) = (1, 1)) && decide (bL.getD 1 (0, 1) = (1, 2)) &&
   decide (bL.getD 903 (0, 1) = (1, 160))
+
+def dOKRow (g : ℕ × List (ℕ × ℕ × ℕ × ℕ)) : Bool :=
+  match g.2.find? (fun e => decide (e.1 = 2)) with
+  | some e => decide (0 < e.2.1) && decide (e.2.1 ≤ e.2.2.1) && decide (0 < e.2.2.1)
+  | none => false
 
 def dOK (j : ℕ) : Bool :=
   match (classRow j).2.find? (fun e => decide (e.1 = 2)) with
   | some e => decide (0 < e.2.1) && decide (e.2.1 ≤ e.2.2.1) && decide (0 < e.2.2.1)
   | none => false
 
+def checkSmallZip : List (Nat × Nat × List (Nat × Nat × Nat × Nat)) → List (Nat × Nat) → Bool
+  | [], _ => true
+  | _, [] => true
+  | g :: gs, p :: ps =>
+    !g.2.2.isEmpty &&
+    g.2.2.all (fun e => Nat.ble 1 e.1 && Nat.ble (e.1 * p.1) p.2) &&
+    checkSmallZip gs ps
+
+private lemma checkSmallZip_spec :
+    ∀ (gs : List (Nat × Nat × List (Nat × Nat × Nat × Nat))) (ps : List (Nat × Nat)),
+      checkSmallZip gs ps = true →
+      ∀ i (hg : i < gs.length) (hp : i < ps.length),
+        (gs[i]).2.2 ≠ [] ∧ ∀ e ∈ (gs[i]).2.2, 1 ≤ e.1 ∧ e.1 * (ps[i]).1 ≤ (ps[i]).2
+  | [], _, _, _, hg, _ => absurd hg (Nat.not_lt_zero _)
+  | _, [], _, _, _, hp => absurd hp (Nat.not_lt_zero _)
+  | g :: gs, p :: ps, h, 0, _, _ => by
+      simp only [checkSmallZip, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+        List.all_eq_true, Nat.ble_eq] at h
+      exact ⟨h.1.1, fun e he => h.1.2 e he⟩
+  | _ :: gs, _ :: ps, h, i + 1, hg, hp => by
+      simp only [checkSmallZip, Bool.and_eq_true] at h
+      exact checkSmallZip_spec gs ps h.2 i (by simpa using hg) (by simpa using hp)
+
 def checkLarge : Bool :=
-  (List.range' 2 341).all (fun j => decide ((bL.getD j (0, 1)).2 ≤ 3 * (bL.getD j (0, 1)).1)) &&
-  (List.range' 2 341).all dOK
+  ((bL.drop 2).take 341).all (fun p => Nat.ble p.2 (3 * p.1)) &&
+  (propL.take 341).all (fun g => dOKRow g.2)
 
 def checkSmall : Bool :=
-  (List.range' 343 561).all (fun j => !(classRow j).2.isEmpty &&
-    (classRow j).2.all (fun e => decide (1 ≤ e.1) &&
-      decide (e.1 * (bL.getD (j - 1) (0, 1)).1 ≤ (bL.getD (j - 1) (0, 1)).2)))
+  checkSmallZip ((propL.drop 341).take 561) (bL.drop 342)
 
-def checkRows : Bool := (List.range' 343 562).all (fun j => rowOK (classRow j))
+def checkRows : Bool :=
+  (propL.drop 341).all (fun g => rowOK g.2)
 
 def checkC : Bool :=
   antiB cL && decide (cL.length = 27) && decide (cL.getD 0 (0, 1) = (1, 160)) &&
@@ -201,31 +255,72 @@ lemma b_den_pos {j : ℕ} (hj : j < 904) : 0 < (bL.getD j (0, 1)).2 :=
 lemma q_bM : q (bL.getD 903 (0, 1)) = 1 / 160 := by
   rw [hB.2.2.2.2.2]; unfold q; norm_num
 
+private lemma getElem_drop_add {α : Type*} (l : List α) (d i k : Nat)
+    (h1 : i < (l.drop d).length) (h2 : k < l.length) (hk : d + i = k) :
+    (l.drop d)[i] = l[k] := by
+  subst hk; rw [List.getElem_drop]
+
+private lemma getElem_drop_take_add {α : Type*} (l : List α) (d n i k : Nat)
+    (h1 : i < ((l.drop d).take n).length) (h2 : k < l.length) (hk : d + i = k) :
+    ((l.drop d).take n)[i] = l[k] := by
+  subst hk; rw [List.getElem_take, List.getElem_drop]
+
+lemma getElem_idx_eq {α : Type*} (l : List α) {i j : Nat}
+    (hi : i < l.length) (hj : j < l.length) (h : i = j) : l[i] = l[j] := by
+  subst h; rfl
+
 lemma large_facts {j : ℕ} (hj2 : 2 ≤ j) (hjL : j ≤ 342) :
     (bL.getD j (0, 1)).2 ≤ 3 * (bL.getD j (0, 1)).1 ∧ dOK j = true := by
   have h := checkLarge_ok
   unfold checkLarge at h
   rw [Bool.and_eq_true] at h
-  have hm : j ∈ List.range' 2 341 := List.mem_range'_1.2 ⟨hj2, by omega⟩
-  exact ⟨of_decide_eq_true (List.all_eq_true.1 h.1 j hm), List.all_eq_true.1 h.2 j hm⟩
+  obtain ⟨h1, h2⟩ := h
+  refine ⟨?_, ?_⟩
+  · have hbLen := hB.2.2.1
+    rw [List.getD_eq_getElem _ _ (by rw [hbLen]; omega)]
+    have hmem : bL[j]'(by rw [hbLen]; omega) ∈ (bL.drop 2).take 341 := by
+      have hidx := getElem_drop_take_add bL 2 341 (j - 2) j
+        (by simp [hbLen]; omega) (by rw [hbLen]; omega) (by omega)
+      rw [← hidx]
+      exact List.getElem_mem _
+    exact Nat.ble_eq.mp (List.all_eq_true.1 h1 _ hmem)
+  · change dOKRow (classRow j) = true
+    rw [classRow_eq_getElem hj2 (by omega)]
+    have hpLen := hpropKeys.1
+    have hmem : propL[j - 2]'(by rw [hpLen]; omega) ∈ propL.take 341 := by
+      have hidx : propL[j - 2]'(by rw [hpLen]; omega) =
+          (propL.take 341)[j - 2]'(by simp [hpLen]; omega) := by
+        rw [List.getElem_take]
+      rw [hidx]
+      exact List.getElem_mem _
+    exact List.all_eq_true.1 h2 _ hmem
 
 lemma small_facts {j : ℕ} (hjL : 342 < j) (hjM : j ≤ 903) :
     (classRow j).2 ≠ [] ∧ ∀ e ∈ (classRow j).2,
       1 ≤ e.1 ∧ e.1 * (bL.getD (j - 1) (0, 1)).1 ≤ (bL.getD (j - 1) (0, 1)).2 := by
-  have h := checkSmall_ok
-  unfold checkSmall at h
-  have h1 := List.all_eq_true.1 h j (List.mem_range'_1.2 ⟨by omega, by omega⟩)
-  rw [Bool.and_eq_true] at h1
-  refine ⟨?_, fun e he => ?_⟩
-  · have := h1.1; intro hnil; rw [hnil] at this; simp at this
-  · have h2 := List.all_eq_true.1 h1.2 e he
-    rw [Bool.and_eq_true] at h2
-    exact ⟨of_decide_eq_true h2.1, of_decide_eq_true h2.2⟩
+  have hpLen := hpropKeys.1
+  have hbLen := hB.2.2.1
+  have hs := checkSmallZip_spec _ _ checkSmall_ok (j - 343) (by simp [hpLen]; omega) (by simp [hbLen]; omega)
+  have hp_eq : (((propL.drop 341).take 561)[j - 343]'(by simp [hpLen]; omega)).2 = classRow j := by
+    have hidx := getElem_drop_take_add propL 341 561 (j - 343) (j - 2)
+      (by simp [hpLen]; omega) (by rw [hpLen]; omega) (by omega)
+    rw [hidx, classRow_eq_getElem (by omega) (by omega)]
+  have hb_eq : (bL.drop 342)[j - 343]'(by simp [hbLen]; omega) = bL.getD (j - 1) (0, 1) := by
+    have hidx := getElem_drop_add bL 342 (j - 343) (j - 1)
+      (by simp [hbLen]; omega) (by rw [hbLen]; omega) (by omega)
+    rw [hidx, List.getD_eq_getElem _ _ (by rw [hbLen]; omega)]
+  rw [hp_eq, hb_eq] at hs
+  exact hs
 
 lemma row_facts {j : ℕ} (hjL : 342 < j) (hjM : j ≤ 904) : rowOK (classRow j) = true := by
-  have h := checkRows_ok
-  unfold checkRows at h
-  exact List.all_eq_true.1 h j (List.mem_range'_1.2 ⟨by omega, by omega⟩)
+  have hpLen := hpropKeys.1
+  rw [classRow_eq_getElem (by omega) hjM]
+  have hmem : propL[j - 2]'(by rw [hpLen]; omega) ∈ propL.drop 341 := by
+    have hidx := getElem_drop_add propL 341 (j - 343) (j - 2)
+      (by simp [hpLen]; omega) (by rw [hpLen]; omega) (by omega)
+    rw [← hidx]
+    exact List.getElem_mem _
+  exact List.all_eq_true.1 checkRows_ok _ hmem
 
 lemma tiny_facts : (classRow 904).2 ≠ [] ∧ ∀ e ∈ (classRow 904).2,
     0 < (resL.getD (e.1 - 1) (0, 1)).2 ∧

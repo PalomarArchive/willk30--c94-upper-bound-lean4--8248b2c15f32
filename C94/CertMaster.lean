@@ -1,7 +1,7 @@
 module
 
 public import C94.CertTable
-public import C94.Master
+public import C94.Accounting
 
 /-!
 # C94 — the published table: additive constant 7015, `B ≥ 1/2`, accounting and master theorem
@@ -22,6 +22,29 @@ Kernel-evaluated Boolean checkers over the generated certificate data (`decide +
 -/
 
 @[expose] public section
+
+namespace C94
+
+open Classical
+
+/-- **v4 master theorem.**  For every well-formed table with `B ≥ 1/2`, every finite endpoint
+set `E` and every `R`: if the pricing certificate (G2) holds, then the v4 algorithm produces a
+valid packing of every finite input with `A(I) ≤ R·OPT(I) + C(τ)`, and its asymptotic
+competitive ratio is at most `R`.  The per-run accounting `A ≤ W + C` is proved
+(`v4_accounting`), not assumed. -/
+theorem v4_master (τ : Table) (hτ : τ.WF) (hB : 1 / 2 ≤ τ.tinyB) (E : Finset ℝ) (R : ℝ)
+    (hG2 : ∀ t, t ∉ E → 0 < t → t < 1 / 2 → ∃ rp : RowParams, RowValid τ t rp ∧
+      ∀ B : List Item, load B ≤ 1 → weightOf (wt τ t rp) B ≤ R) :
+    (∀ I, IsPacking I ((v4 τ hτ).packing I)) ∧ (v4 τ hτ).AdditiveBound R τ.Cconst ∧
+      (v4 τ hτ).asymptoticRatio ≤ (R : EReal) := by
+  have hex := fun I => v4_accounting_exists τ hτ hB I E
+  choose tI htE ht0 ht1 hacc using hex
+  have hrow := fun I => hG2 (tI I) (htE I) (ht0 I) (ht1 I)
+  choose rpI hvI hpI using hrow
+  exact weighting_master (v4 τ hτ) (v4_feasible τ hτ) R τ.Cconst (fun I => wt τ (tI I) (rpI I))
+    (fun I => hacc I (rpI I) (hvI I)) (fun I B hB' => hpI I B hB')
+
+end C94
 
 namespace C94.Cert
 
@@ -122,10 +145,13 @@ def Lgood (g : ℕ × List (ℕ × ℕ × ℕ × ℕ)) : Bool :=
   decide (0 < (Lfrac g).2) && decide (1 ≤ g.2.length) && decide (1 ≤ lmax (g.2.map (·.1))) &&
   decide ((g.2.map (·.1)).sum ≤ g.2.length * lmax (g.2.map (·.1)))
 
+def Lcost (r : ℕ × List (ℕ × ℕ × ℕ × ℕ)) : ℕ :=
+  ceilDiv (1000000 * (Lfrac r).1) (Lfrac r).2
+
 def checkL : Bool :=
-  (List.range' 343 561).all (fun j => Lgood (classRow j)) &&
-  decide (((List.range' 343 561).map (fun j =>
-    ceilDiv (1000000 * (Lfrac (classRow j)).1) (Lfrac (classRow j)).2)).sum ≤ 4253 * 1000000)
+  let rows := (propL.drop 341).take 561
+  rows.all (fun g => Lgood g.2) &&
+  Nat.ble (rows.map (fun g => Lcost g.2)).sum (4253 * 1000000)
 
 theorem checkL_ok : checkL = true := by decide +kernel
 
@@ -194,14 +220,37 @@ theorem Lsmall_eq {j : ℕ} (hjL : 342 < j) (hjM : j ≤ 903) (hg : Lgood (class
   ring
 
 /-- **`Σ_{small j} L_j ≤ 4253`** for the published table. -/
+private lemma map_snd_comp {α β γ : Type*} (f : β → γ) (l : List (α × β)) :
+    l.map (fun g => f g.2) = (l.map (·.2)).map f := by
+  rw [List.map_map]; rfl
+
+private lemma map_comp_fn {α β γ : Type*} (f : β → γ) (h : α → β) (l : List α) :
+    l.map (fun j => f (h j)) = (l.map h).map f := by
+  rw [List.map_map]; rfl
+
 theorem Lsmall_sum_le : ∑ j ∈ Ioc 342 903, tbl.Lsmall j ≤ 4253 := by
   have h := checkL_ok
   unfold checkL at h
   rw [Bool.and_eq_true] at h
-  obtain ⟨hgood, hsum⟩ := h
-  have hsum' := of_decide_eq_true hsum
+  obtain ⟨hgood0, hsum⟩ := h
+  have hrows_map : ((propL.drop 341).take 561).map (·.2) = (List.range' 343 561).map classRow := by
+    apply List.ext_getElem
+    · simp [hpropKeys.1]
+    · intro i h1 h2
+      have hi : i < 561 := by simpa using h2
+      simp only [List.getElem_map, List.getElem_take, List.getElem_drop, List.getElem_range']
+      rw [classRow_eq_getElem (by omega) (by omega)]
+      exact congrArg Prod.snd
+        (getElem_idx_eq propL (by rw [hpropKeys.1]; omega) (by rw [hpropKeys.1]; omega) (by omega))
+  have hgood : (List.range' 343 561).all (fun j => Lgood (classRow j)) = true := by
+    have h0 : ((List.range' 343 561).map classRow).all Lgood = true := by
+      rw [← hrows_map, List.all_map]
+      exact hgood0
+    rwa [List.all_map] at h0
+  have hsum_raw := Nat.ble_eq.mp hsum
+  rw [map_snd_comp Lcost _, hrows_map, ← map_comp_fn Lcost classRow _] at hsum_raw
   have hle : ∀ j ∈ Ioc 342 903, tbl.Lsmall j ≤
-      (ceilDiv (1000000 * (Lfrac (classRow j)).1) (Lfrac (classRow j)).2 : ℝ) / 1000000 := by
+      (Lcost (classRow j) : ℝ) / 1000000 := by
     intro j hj
     obtain ⟨hjL, hjM⟩ := mem_Ioc.1 hj
     have hg := List.all_eq_true.1 hgood j (List.mem_range'_1.2 ⟨by omega, by omega⟩)
@@ -209,18 +258,15 @@ theorem Lsmall_sum_le : ∑ j ∈ Ioc 342 903, tbl.Lsmall j ≤ 4253 := by
     have hpos : 0 < (Lfrac (classRow j)).2 := by
       simp only [Lgood, Bool.and_eq_true, decide_eq_true_eq] at hg; exact hg.1.1.1
     have := q_le_ceilDiv (a := (Lfrac (classRow j)).1) hpos 1000000 (by norm_num)
-    simpa using this
+    simpa [Lcost] using this
   refine le_trans (Finset.sum_le_sum hle) ?_
   rw [← Finset.sum_div, div_le_iff₀ (by norm_num)]
-  have e : ∑ j ∈ Ioc 342 903,
-      (ceilDiv (1000000 * (Lfrac (classRow j)).1) (Lfrac (classRow j)).2 : ℝ) =
-      (((List.range' 343 561).map (fun j =>
-        ceilDiv (1000000 * (Lfrac (classRow j)).1) (Lfrac (classRow j)).2)).sum : ℝ) := by
-    rw [Nat.Ioc_eq_range']
-    rw [Nat.cast_list_sum, List.map_map]
+  have e : ∑ j ∈ Ioc 342 903, (Lcost (classRow j) : ℝ) =
+      (((List.range' 343 561).map (fun j => Lcost (classRow j))).sum : ℝ) := by
+    rw [Nat.Ioc_eq_range', Nat.cast_list_sum, List.map_map]
     rfl
   rw [e]
-  exact_mod_cast hsum'
+  exact_mod_cast hsum_raw
 
 /-! ## Tiny pool: `B ≥ 1/2` -/
 
